@@ -1,0 +1,30 @@
+node_modules/
+dist/
+build/
+.env
+.env.local
+*.log
+.DS_Store
+coverage/
+
+# Secrets and env backups
+.env.*
+!.env.example
+*.jks
+*.keystore
+keystore.properties
+
+# Database backups
+backups/
+*.sql
+
+# Android / mobile build outputs
+.gradle/
+local.properties
+*.apk
+*.aab
+
+# Local scratch / tooling
+.tmp/
+.claude/settings.local.json
+!client/.env.production
