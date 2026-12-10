@@ -1,6 +1,9 @@
 /**
  * Purchase Order list. Sheet: "PO".
  *
+ * One row per PO DOCUMENT - a multi-item PO is one entry, not one per item.
+ * Its lines are listed on the document page.
+ *
  * Server-side paginated, filtered and sorted - `useResourceList` sends the
  * query and the API answers with one page. Nothing here loads a table of
  * purchase orders into the browser and filters it locally.
@@ -30,13 +33,14 @@ import {
   Spinner,
   StatusBadge,
   TextInput,
+  ClearFilters,
 } from '../../components/ui.jsx';
-import { StateBadge } from '../../components/workflow.jsx';
-import { fmtDate, fmtMoney, fmtNum } from '../../utils/format.js';
+import { fmtDate, fmtMoney, fmtNum, fmtOrder, fmtVendor } from '../../utils/format.js';
 import PurchaseOrderForm from './PurchaseOrderForm.jsx';
 import { loadFailed } from '../../services/loadFailures.js';
 import { ExportButton } from '../../components/dataTransfer.jsx';
 import TableWrap from '../../components/TableWrap.jsx';
+import DateRangeFilter from '../../components/DateRangeFilter.jsx';
 
 const STATUS_OPTIONS = [
   { value: 'PENDING', label: 'Pending' },
@@ -46,10 +50,6 @@ const STATUS_OPTIONS = [
   { value: 'CANCELLED', label: 'Cancelled' },
 ];
 
-const ORDER_TYPE_OPTIONS = [
-  { value: 'AS_PER_STYLE', label: 'As per style' },
-  { value: 'BULK', label: 'Bulk' },
-];
 
 /**
  * What this register can show, and what it shows unasked.
@@ -64,9 +64,9 @@ const ORDER_TYPE_OPTIONS = [
  * one click away for whoever is chasing approvals.
  */
 const COLUMNS = [
-  { key: 'poId', label: 'PO ID' },
+  { key: 'poId', label: 'PO No' },
   { key: 'date', label: 'Date' },
-  { key: 'item', label: 'Item' },
+  { key: 'item', label: 'Items' },
   { key: 'vendor', label: 'Vendor' },
   { key: 'uom', label: 'UOM', optional: true },
   { key: 'orderQty', label: 'Order Qty' },
@@ -74,7 +74,9 @@ const COLUMNS = [
   { key: 'amount', label: 'Amount' },
   { key: 'received', label: 'Received', optional: true },
   { key: 'orderNo', label: 'Order No', optional: true },
-  { key: 'workflow', label: 'Workflow', optional: true },
+  { key: 'styleNo', label: 'Style No', optional: true },
+  { key: 'containerNo', label: 'Container', optional: true },
+  { key: 'workflow', label: 'Approval', optional: true },
   { key: 'status', label: 'Status' },
 ];
 
@@ -84,14 +86,15 @@ export default function PurchaseOrderList() {
 
   const cols = useOptionalColumns('purchase-orders', COLUMNS);
 
-  const list = useResourceList((params) => poApi.list(params), {
+  const list = useResourceList((params) => poApi.listDocuments(params), {
     defaultSort: 'poDate',
     defaultDir: 'desc',
     initialFilters: {
       status: '',
       vendorId: '',
       orderId: '',
-      orderMode: '',
+      dateFrom: '',
+      dateTo: '',
     },
   });
 
@@ -101,6 +104,7 @@ export default function PurchaseOrderList() {
   const [banner, setBanner] = useState(null);
 
   const canCreate = can('PURCHASE_ORDER.CREATE');
+  const canEdit = can('PURCHASE_ORDER.EDIT');
 
   useEffect(() => {
     vendorsApi.options().then(setVendorOptions).catch(loadFailed(setVendorOptions, 'vendors'));
@@ -119,9 +123,14 @@ export default function PurchaseOrderList() {
               rowCount={list.meta.total}
             />
             {canCreate && (
+              <>
+              <button type="button" className="btn" onClick={() => navigate('/purchase-orders/new-document')}>
+                New multi-item PO
+              </button>
               <button type="button" className="btn btn-primary" onClick={() => setCreating(true)}>
                 New purchase order
               </button>
+              </>
             )}
           </>
         }
@@ -148,7 +157,7 @@ export default function PurchaseOrderList() {
               <TextInput
                 id="po-search"
                 type="search"
-                placeholder="Search PO ID, item, HSN, remarks..."
+                placeholder="Search PO ID, item, HSN, container, remarks…"
                 value={list.search}
                 onChange={(e) => list.setSearch(e.target.value)}
               />
@@ -159,7 +168,7 @@ export default function PurchaseOrderList() {
             <RecordSelect
               id="po-f-vendor"
               options={vendorOptions}
-              getLabel={(v) => v.vendorName}
+              getLabel={fmtVendor}
               placeholder="All vendors"
               value={list.filters.vendorId ?? ''}
               onChange={(e) => list.setFilter('vendorId', e.target.value)}
@@ -170,12 +179,13 @@ export default function PurchaseOrderList() {
             <RecordSelect
               id="po-f-order"
               options={orderOptions}
-              getLabel={(o) => o.orderNo}
+              getLabel={fmtOrder}
               placeholder="All orders"
               value={list.filters.orderId ?? ''}
               onChange={(e) => list.setFilter('orderId', e.target.value)}
             />
           </Field>
+
 
           <Field label="Status" htmlFor="po-f-status">
             <EnumSelect
@@ -186,34 +196,29 @@ export default function PurchaseOrderList() {
               onChange={(e) => list.setFilter('status', e.target.value)}
             />
           </Field>
+          <DateRangeFilter filters={list.filters} setFilter={list.setFilter} />
 
-          <Field label="Order type" htmlFor="po-f-type">
-            <EnumSelect
-              id="po-f-type"
-              options={ORDER_TYPE_OPTIONS}
-              placeholder="All"
-              value={list.filters.orderMode ?? ''}
-              onChange={(e) => list.setFilter('orderMode', e.target.value)}
-            />
-          </Field>
+          <ClearFilters list={list} />
         </div>
 
         <TableWrap>
           <table className="data">
             <thead>
               <tr>
-                <SortableTh field="poId" label="PO ID" sortBy={list.sortBy} sortDir={list.sortDir} onSort={list.toggleSort} />
+                <SortableTh field="poNo" label="PO No" sortBy={list.sortBy} sortDir={list.sortDir} onSort={list.toggleSort} />
                 <SortableTh field="poDate" label="Date" sortBy={list.sortBy} sortDir={list.sortDir} onSort={list.toggleSort} />
-                <SortableTh field="item" label="Item" sortBy={list.sortBy} sortDir={list.sortDir} onSort={list.toggleSort} />
+                <th>Items</th>
                 <th>Vendor</th>
                 {cols.show('uom') && <th>UOM</th>}
-                <SortableTh field="orderQty" label="Order Qty" sortBy={list.sortBy} sortDir={list.sortDir} onSort={list.toggleSort} className="num" />
-                {cols.show('rate') && <SortableTh field="rate" label="Rate" sortBy={list.sortBy} sortDir={list.sortDir} onSort={list.toggleSort} className="num" />}
-                <SortableTh field="amount" label="Amount" sortBy={list.sortBy} sortDir={list.sortDir} onSort={list.toggleSort} className="num" />
-                {cols.show('received') && <SortableTh field="receivedQty" label="Received" sortBy={list.sortBy} sortDir={list.sortDir} onSort={list.toggleSort} className="num" />}
+                <th className="num">Order Qty</th>
+                {cols.show('rate') && <th className="num">Rate</th>}
+                <th className="num">Amount</th>
+                {cols.show('received') && <th className="num">Received</th>}
                 {cols.show('orderNo') && <th>Order No</th>}
-                {cols.show('workflow') && <th>Workflow</th>}
-                <SortableTh field="status" label="Status" sortBy={list.sortBy} sortDir={list.sortDir} onSort={list.toggleSort} />
+                {cols.show('styleNo') && <th>Style No</th>}
+                {cols.show('containerNo') && <th>Container</th>}
+                {cols.show('workflow') && <th>Approval</th>}
+                <th>Status</th>
                 <ColumnMenu {...cols} />
               </tr>
             </thead>
@@ -221,7 +226,7 @@ export default function PurchaseOrderList() {
               {list.loading && (
                 <tr>
                   <td colSpan={cols.colSpan} className="loading-row">
-                    <Spinner label="Loading purchase orders..." />
+                    <Spinner label="Loading purchase orders…" />
                   </td>
                 </tr>
               )}
@@ -244,48 +249,64 @@ export default function PurchaseOrderList() {
               )}
 
               {!list.loading &&
-                list.rows.map((po) => (
+                list.rows.map((doc) => {
+                  const [first] = doc.lines;
+                  const more = doc.lineCount - 1;
+                  const single = doc.lineCount === 1 ? first : null;
+                  return (
                   <tr
-                    key={po.id}
-                    onClick={() => navigate(`/purchase-orders/${po.id}`)}
-                    className={`clickable ${po.approvalStatus === 'REJECTED' || po.status === 'CANCELLED' ? 'inactive' : ''}`}
+                    key={doc.id}
+                    onClick={() => navigate(`/purchase-orders/documents/${doc.id}`)}
+                    className={`clickable ${doc.approvalStatus === 'REJECTED' || doc.status === 'CANCELLED' ? 'inactive' : ''}`}
                   >
-                    <td className="code">{po.poId}</td>
-                    <td className="nowrap">{fmtDate(po.poDate)}</td>
-                    <td>
-                      {po.item}
-                      {(po.subCategory || po.accessoriesItem) && (
-                        <div className="faint">{po.subCategory ?? po.accessoriesItem}</div>
+                    <td className="code">{doc.poNo}</td>
+                    <td className="nowrap">{fmtDate(doc.poDate)}</td>
+                    <td style={{ minWidth: 220 }}>
+                      {first?.item}
+                      {first && (first.subCategory || first.accessoriesItem) && (
+                        <span className="faint">, {first.subCategory ?? first.accessoriesItem}</span>
                       )}
+                      {more > 0 && <div className="faint">+ {more} more item{more === 1 ? '' : 's'}</div>}
                     </td>
-                    <td>{po.vendor?.vendorName ?? '-'}</td>
-                    {cols.show('uom') && <td>{po.uom}</td>}
-                    <td className="num">{fmtNum(po.orderQty)}</td>
-                    {cols.show('rate') && <td className="num">{fmtNum(po.rate, { decimals: 4 })}</td>}
+                    <td style={{ minWidth: 140 }}>{doc.vendor?.vendorName ?? '-'}</td>
+                    {cols.show('uom') && <td>{doc.uom ?? 'Mixed'}</td>}
+                    <td className="num nowrap">{doc.orderQty == null ? <span className="faint">Mixed UOM</span> : fmtNum(doc.orderQty)}</td>
+                    {cols.show('rate') && <td className="num">{single ? fmtNum(single.rate, { decimals: 4 }) : '-'}</td>}
                     <td className="num">
-                      <strong>{fmtMoney(po.amount)}</strong>
-                      <div className="faint">{po.amountCalculation}</div>
+                      <strong>{fmtMoney(doc.totalAmount)}</strong>
+                      {doc.lineCount > 1 && <div className="faint">{doc.lineCount} lines</div>}
                     </td>
                     {cols.show('received') && (
-                      <td className="num">
-                        {fmtNum(po.receivedQty)}
-                        {Number(po.pendingQty) > 0 && (
-                          <div className="faint">{fmtNum(po.pendingQty)} due</div>
-                        )}
-                      </td>
+                      <td className="num">{doc.receivedQty == null ? '-' : fmtNum(doc.receivedQty)}</td>
                     )}
-                    {cols.show('orderNo') && <td className="code">{po.order?.orderNo ?? '-'}</td>}
+                    {cols.show('orderNo') && <td className="code">{doc.orderNos.length ? doc.orderNos.join(', ') : '-'}</td>}
+                    {cols.show('styleNo') && <td className="code">{doc.styleNos?.length ? doc.styleNos.join(', ') : '-'}</td>}
+                    {/* A document may buy for more than one container, exactly as
+                        it may buy for more than one order - both are listed. */}
+                    {cols.show('containerNo') && (
+                      <td className="code">{doc.containerNos?.length ? doc.containerNos.join(', ') : '-'}</td>
+                    )}
                     {cols.show('workflow') && (
                       <td>
-                        <StateBadge state={po.workflowState} />
+                        <StatusBadge status={doc.approvalStatus} />
                       </td>
                     )}
                     <td>
-                      <StatusBadge status={po.status} />
+                      <StatusBadge status={doc.status} />
                     </td>
-                    <td />
+                    {/* Lines are edited one by one on the document, so Edit
+                        opens it - while anything on it is still undecided. */}
+                    <td className="actions">
+                      {canEdit && ['PENDING', 'PARTLY_APPROVED'].includes(doc.approvalStatus) && (
+                        <button type="button" className="btn btn-sm"
+                          onClick={(e) => { e.stopPropagation(); navigate(`/purchase-orders/documents/${doc.id}`); }}>
+                          Edit
+                        </button>
+                      )}
+                    </td>
                   </tr>
-                ))}
+                  );
+                })}
             </tbody>
           </table>
         </TableWrap>
@@ -303,6 +324,7 @@ export default function PurchaseOrderList() {
         <Modal title="New purchase order" size="wide" onClose={() => setCreating(false)}>
           <PurchaseOrderForm
             onCancel={() => setCreating(false)}
+            onAddItem={(fromPo) => navigate('/purchase-orders/new-document', { state: { fromPo } })}
             onSaved={(saved) => {
               setCreating(false);
               setBanner({

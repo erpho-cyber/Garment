@@ -51,6 +51,51 @@ export const list = asyncHandler(async (req, res) => {
   });
 });
 
+/**
+ * One row per PURCHASE ORDER rather than per receipt line - an order delivered
+ * on three bills is one entry, with its three receipts inside it. Same filters
+ * as `list`, and the same totals envelope, because the footer is the same
+ * footer: it still adds up RECEIPTS, not orders.
+ */
+export const listByPurchaseOrder = asyncHandler(async (req, res) => {
+  const q = parseListQuery(req, {
+    sortable: service.PO_SORTABLE,
+    defaultSort: 'poDate',
+    defaultDir: 'desc',
+  });
+  const {
+    purchaseOrderId, vendorId, gatePassId, itemId, purpose, status,
+    dateFrom, dateTo, breachesOnly,
+  } = req.query;
+
+  const result = await service.listByPurchaseOrder({
+    ...q,
+    purchaseOrderId,
+    vendorId,
+    gatePassId,
+    itemId,
+    purpose,
+    status,
+    dateFrom,
+    dateTo,
+    breachesOnly,
+  });
+
+  return res.status(200).json({
+    success: true,
+    data: result.rows,
+    meta: {
+      total: result.total,
+      page: result.page,
+      pageSize: result.pageSize,
+      pageCount: result.pageSize > 0 ? Math.ceil(result.total / result.pageSize) : 0,
+      hasNext: result.page * result.pageSize < result.total,
+      hasPrev: result.page > 1,
+      totals: result.totals,
+    },
+  });
+});
+
 export const get = asyncHandler(async (req, res) => ok(res, await service.getById(req.params.id)));
 
 /**
@@ -94,3 +139,13 @@ export const invoiceView = asyncHandler(async (req, res) =>
 
 /** The GST slabs, for the rate dropdown. */
 export const gstRates = asyncHandler(async (_req, res) => ok(res, await tax.rateOptions()));;
+
+// --- Multi-line documents -----------------------------------------------------
+
+export const createDocument = asyncHandler(async (req, res) =>
+  ok(res, await service.createDocument(req.body, poster(req)), 201),
+);
+
+export const getDocument = asyncHandler(async (req, res) =>
+  ok(res, await service.getDocument(req.params.id)),
+);

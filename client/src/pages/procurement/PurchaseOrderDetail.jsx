@@ -26,10 +26,20 @@ import {
   StateBadge,
   WorkflowTrail,
 } from '../../components/workflow.jsx';
-import { Detail, DetailGrid, TraceChain } from '../shared/Detail.jsx';
+import {
+  Detail,
+  DetailGrid,
+  DetailSection,
+  DetailSections,
+  DocTitle,
+  Figure,
+  Figures,
+  TraceChain,
+} from '../shared/Detail.jsx';
 import { fmtDate, fmtMoney, fmtNum } from '../../utils/format.js';
 import PurchaseOrderForm from './PurchaseOrderForm.jsx';
 import TableWrap from '../../components/TableWrap.jsx';
+import { CloseLineDialog, PartOfDocument, canCloseShort } from './DocumentPages.jsx';
 
 export default function PurchaseOrderDetail() {
   const { id } = useParams();
@@ -43,6 +53,7 @@ export default function PurchaseOrderDetail() {
   const [editing, setEditing] = useState(false);
   const [dialog, setDialog] = useState(null); // approve | reject | reopen
   const [deleting, setDeleting] = useState(false);
+  const [closing, setClosing] = useState(false);
 
   const canEdit = can('PURCHASE_ORDER.EDIT');
   // F-10: the permission says what this ROLE may do; `canApprove` from the
@@ -85,19 +96,24 @@ export default function PurchaseOrderDetail() {
     return (
       <div className="card">
         <div className="loading-row">
-          <Spinner label="Loading purchase order..." />
+          <Spinner label="Loading purchase order…" />
         </div>
       </div>
     );
   }
   if (!po) return <Alert kind="error">{banner?.text ?? 'Purchase order not found'}</Alert>;
 
-  const { traceability, receipts, gatePasses, editable, history, usage } = po;
+  const { traceability, receipts, gatePasses, editable, history } = po;
 
   return (
     <>
       <PageHeader
-        title={`Purchase Order ${po.poId}`}
+        title={
+          <DocTitle no={po.poId}>
+            <StateBadge state={po.workflowState} />
+            <StatusBadge status={po.status} />
+          </DocTitle>
+        }
         actions={
           <>
             <button type="button" className="btn" onClick={() => navigate('/purchase-orders')}>
@@ -117,6 +133,28 @@ export default function PurchaseOrderDetail() {
                 Edit
               </button>
             )}
+            {canEdit && canCloseShort(po) && (
+              <button type="button" className="btn" onClick={() => setClosing(true)}>
+                Close
+              </button>
+            )}
+            {/*
+              * The decision itself. `editable.canDecide` is the server's own
+              * answer - still pending, not cancelled, and complete enough for a
+              * vendor to act on - so the button is offered only when pressing it
+              * would succeed. Without these two the Approvals queue sent an
+              * approver to a screen with nothing to approve with.
+              */}
+            {canApprove && editable.canDecide && (
+              <>
+                <button type="button" className="btn btn-primary" onClick={() => setDialog('approve')}>
+                  Approve
+                </button>
+                <button type="button" className="btn btn-danger" onClick={() => setDialog('reject')}>
+                  Reject
+                </button>
+              </>
+            )}
             {canApprove && editable.canReopen && (
               <button type="button" className="btn" onClick={() => setDialog('reopen')}>
                 Reopen
@@ -131,26 +169,11 @@ export default function PurchaseOrderDetail() {
         }
       />
 
+      <PartOfDocument header={po.header} to={`/purchase-orders/documents/${po.header?.id}`} label="purchase order" />
+
       {banner && (
         <Alert kind={banner.kind} onDismiss={() => setBanner(null)}>
           {banner.text}
-        </Alert>
-      )}
-
-      {po.approvalStatus === 'PENDING' && (
-        <Alert kind="warning">
-          This purchase order is awaiting approval. Goods cannot be received against it until it is
-          approved.
-          {canApprove && (
-            <span className="row" style={{ marginTop: 8 }}>
-              <button type="button" className="btn btn-sm btn-primary" onClick={() => setDialog('approve')}>
-                Approve
-              </button>
-              <button type="button" className="btn btn-sm btn-danger" onClick={() => setDialog('reject')}>
-                Reject
-              </button>
-            </span>
-          )}
         </Alert>
       )}
 
@@ -162,8 +185,21 @@ export default function PurchaseOrderDetail() {
 
       {po.approvalStatus === 'APPROVED' && (
         <Alert kind="success">
-          Approved by {po.approvedByName} on {fmtDate(po.approvedAt)}. Goods may be received
-          against it.
+          Approved by {po.approvedByName} on {fmtDate(po.approvedAt)}.
+        </Alert>
+      )}
+
+      {/*
+        * Why there is no Approve button. An approver who arrives from the
+        * queue and finds nothing to press has been told nothing; the server
+        * already lists every gap at once, so say all of them here rather than
+        * let them discover one per attempt.
+        */}
+      {canApprove && po.approvalStatus === 'PENDING' && !editable.canDecide
+        && editable.missingForApproval?.length > 0 && (
+        <Alert kind="warning">
+          Cannot be approved yet. Missing:{' '}
+          {editable.missingForApproval.map((m) => m.label).join(', ')}.
         </Alert>
       )}
 
@@ -175,22 +211,22 @@ export default function PurchaseOrderDetail() {
         complete={traceability.complete}
         incompleteNote={
           !traceability.order
-            ? 'This PO names no buyer order, so it cannot be traced back to one.'
+            ? 'No buyer order on this PO.'
             : !traceability.quotation
-              ? 'This PO was raised without a quotation. That is permitted, but the rate was not competitively authorised.'
+              ? 'Raised without a quotation.'
               : null
         }
         links={[
           traceability.order && {
             label: 'Buyer Order',
             value: traceability.order.orderNo,
-            sub: `${traceability.order.buyerName ?? ''} · ${traceability.order.styleNo ?? ''}`,
+            sub: `${traceability.order.buyerName ?? ''}, ${traceability.order.styleNo ?? ''}`,
             to: `/orders/${traceability.order.id}`,
           },
           traceability.quotation && {
             label: 'Quotation',
             value: traceability.quotation.quotationNo,
-            sub: `${fmtNum(traceability.quotation.rateQuoted, { decimals: 4 })} · ${traceability.quotation.authorisationStatus.toLowerCase()}`,
+            sub: `${fmtNum(traceability.quotation.rateQuoted, { decimals: 4 })}, ${traceability.quotation.authorisationStatus.toLowerCase()}`,
             to: `/quotations/${traceability.quotation.id}`,
             warn: !traceability.quotation.rateMatchesPo
               ? 'The PO rate differs from the rate that was approved.'
@@ -205,59 +241,55 @@ export default function PurchaseOrderDetail() {
         ].filter(Boolean)}
       />
 
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div className="card-header">Purchase Order</div>
-        <div className="stat">
-          <div className="label">Workflow</div>
-          <div className="value" style={{ fontSize: 18 }}>
-            <StateBadge state={po.workflowState} size="lg" />
-          </div>
-          <div className="sub">
-            <StatusBadge status={po.status} />
-          </div>
-        </div>
-      </div>
+      <Figures>
+        <Figure label="Ordered" value={fmtNum(po.orderQty)} unit={po.uom} />
+        <Figure label="Received" value={fmtNum(po.receivedQty)} unit={po.uom} />
+        <Figure
+          label="Balance"
+          value={fmtNum(Math.max(0, Number(po.orderQty ?? 0) - Number(po.receivedQty ?? 0)))}
+          unit={po.uom}
+        />
+        <Figure label="Rate" value={fmtNum(po.rate, { decimals: 4 })} />
+        <Figure label="Amount" value={fmtMoney(po.amount)} />
+      </Figures>
 
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div className="card-header">Purchase order</div>
-        <div className="card-body">
-          <DetailGrid>
-            <Detail label="PO ID" value={po.poId} mono />
-            <Detail label="Date" value={fmtDate(po.poDate)} />
-            <Detail label="Order mode" value={po.orderMode.replace(/_/g, ' ').toLowerCase()} />
-            <Detail label="Vendor" value={`${po.vendor?.vendorName} (${po.vendor?.vendorCode})`} />
-            <Detail label="Address" value={po.address} className="span-2" />
-            <Detail label="GST No" value={po.vendor?.gstNo} />
-            <Detail label="Excess Allowed" value={`${po.excessAllowedPct}%`} />
-            {/*
-              C1: what this PO was actually judged against, as stored on the
-              row. Shown rather than recomputed, because the BOM behind it is
-              free to have moved since - and the point of persisting it is that
-              the ceiling applied here does not move with it.
-            */}
-            {po.computedRequirementQty != null && (
-              <Detail
-                label="Style requirement (frozen at creation)"
-                value={`${po.computedRequirementQty} ${po.uom}`}
-              />
-            )}
-            {po.requirementBasis && (
-              <Detail label="How that was arrived at" value={po.requirementBasis} className="span-2" />
-            )}
-            {po.bulkVarianceQty != null && (
-              <Detail
-                label="Variance vs reference style"
-                value={`${po.bulkVarianceQty} ${po.uom} — recorded, not enforced (bulk order)`}
-                className="span-2"
-              />
-            )}
-            {po.remarks && <Detail label="Remarks" value={po.remarks} className="span-2" />}
-            {po.rejectionReason && (
-              <Detail label="Rejection Reason" value={po.rejectionReason} className="span-2" />
-            )}
-          </DetailGrid>
-        </div>
-      </div>
+      <DetailSections>
+        <DetailSection title="Order">
+          <Detail label="Date" value={fmtDate(po.poDate)} />
+          <Detail label="Order mode" value={po.orderMode.replace(/_/g, ' ').toLowerCase()} />
+          <Detail label="Container No" value={po.containerNo} mono />
+          <Detail label="Excess allowed" value={`${po.excessAllowedPct}%`} />
+          {/*
+            C1: what this PO was actually judged against, as stored on the
+            row. Shown rather than recomputed, because the BOM behind it is
+            free to have moved since - and the point of persisting it is that
+            the ceiling applied here does not move with it.
+          */}
+          {po.computedRequirementQty != null && (
+            <Detail
+              label="Style requirement"
+              value={`${fmtNum(po.computedRequirementQty)} ${po.uom}`}
+              sub={po.requirementBasis}
+            />
+          )}
+          {po.bulkVarianceQty != null && (
+            <Detail
+              label="Variance vs reference style"
+              value={`${fmtNum(po.bulkVarianceQty)} ${po.uom}`}
+              sub="not enforced (bulk order)"
+            />
+          )}
+          {po.remarks && <Detail label="Remarks" value={po.remarks} className="span-2" />}
+          {po.rejectionReason && (
+            <Detail label="Rejection reason" value={po.rejectionReason} className="span-2" />
+          )}
+        </DetailSection>
+        <DetailSection title="Vendor">
+          <Detail label="Vendor" value={po.vendor?.vendorName} sub={po.vendor?.vendorCode} />
+          <Detail label="GST No" value={po.vendor?.gstNo} mono />
+          <Detail label="Address" value={po.address} className="span-2" />
+        </DetailSection>
+      </DetailSections>
 
       {/* --- What was bought ----------------------------------------------- */}
       <MaterialSpec po={po} />
@@ -267,9 +299,9 @@ export default function PurchaseOrderDetail() {
         <div className="card-header">
           <span>Receipts</span>
           <span className="faint" style={{ fontWeight: 400, fontSize: 12 }}>
-            {receipts.count} GRN(s) · {fmtNum(receipts.receivedQty)} {po.uom} ·{' '}
+            {receipts.count} GRN(s), {fmtNum(receipts.receivedQty)} {po.uom},{' '}
             {fmtMoney(receipts.receivedValue)}
-            {receipts.breaches > 0 && ` · ${receipts.breaches} over tolerance`}
+            {receipts.breaches > 0 && `, ${receipts.breaches} over tolerance`}
           </span>
         </div>
         {receipts.count === 0 ? (
@@ -357,6 +389,18 @@ export default function PurchaseOrderDetail() {
       )}
 
       <WorkflowTrail history={history} />
+
+      {closing && (
+        <CloseLineDialog
+          line={po}
+          onCancel={() => setClosing(false)}
+          onDone={async (closed) => {
+            setClosing(false);
+            setBanner({ kind: 'success', text: `${closed.poId} closed - ${String(closed.status).toLowerCase()}.` });
+            await load();
+          }}
+        />
+      )}
 
       {editing && (
         <Modal title={`Edit ${po.poId}`} size="wide" onClose={() => setEditing(false)}>
@@ -448,7 +492,7 @@ function DecisionDialog({ po, mode, onCancel, onDone }) {
             onClick={go}
             disabled={busy || (config.needsReason && text.trim().length < 3)}
           >
-            {busy ? 'Working...' : config.confirm}
+            {busy ? 'Working…' : config.confirm}
           </button>
         </>
       }
@@ -457,7 +501,7 @@ function DecisionDialog({ po, mode, onCancel, onDone }) {
         <Alert kind="error">{error}</Alert>
 
         <p style={{ marginTop: 0 }}>
-          <strong>{po.vendor?.vendorName}</strong> — {fmtNum(po.orderQty)} {po.uom} at{' '}
+          <strong>{po.vendor?.vendorName}</strong>: {fmtNum(po.orderQty)} {po.uom} at{' '}
           {fmtNum(po.rate, { decimals: 4 })}, an amount of <strong>{fmtMoney(po.amount)}</strong>.
         </p>
 
@@ -470,7 +514,7 @@ function DecisionDialog({ po, mode, onCancel, onDone }) {
         )}
         {!po.traceability.quotation && mode === 'approve' && (
           <Alert kind="warning">
-            No quotation is attached. This rate was not competitively authorised.
+            No quotation attached.
           </Alert>
         )}
 
@@ -509,8 +553,8 @@ function MaterialSpec({ po }) {
     ['Item', po.item],
     ['Sub Category', po.subCategory],
     ['Accessories Item', po.accessoriesItem],
-    ['Accessory Type', po.accessoryType],
-    ['Colour', po.colorCode],
+    ['Size', po.size],
+    ['Color', po.colorCode],
     ['Content', po.content],
     ['GSM', po.gsm],
     ['Count', po.count],
@@ -522,9 +566,6 @@ function MaterialSpec({ po }) {
     <div className="card" style={{ marginBottom: 16 }}>
       <div className="card-header">
         <span>Material</span>
-        <span className="faint" style={{ fontWeight: 400, fontSize: 12 }}>
-          as it will be received and stocked
-        </span>
       </div>
       <div className="card-body">
         <DetailGrid>

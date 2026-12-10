@@ -82,6 +82,11 @@ export const ERROR_CODES = {
   APPROVAL_REQUIRED: 'APPROVAL_REQUIRED',
   /** A cutting issue that failed one or more of its nine checks. */
   VERIFICATION_FAILED: 'VERIFICATION_FAILED',
+  /**
+   * A roll of a different shade or dye lot issued against a cutting line
+   * already started on another, with no reason given for mixing them.
+   */
+  SHADE_MIX: 'SHADE_MIX',
 };
 
 function defaultCode(status) {

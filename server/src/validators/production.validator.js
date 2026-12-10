@@ -87,6 +87,8 @@ export const fabricIssueListQuery = listQuery.extend({
   employeeId: uuid.optional(),
   dateFrom: isoDate.optional(),
   dateTo: isoDate.optional(),
+  /// The rolls posted together under one batch number (FIB-0001).
+  batchNo: z.string().trim().max(40).optional(),
 });
 
 export const createFabricIssueSchema = z.object({
@@ -109,6 +111,8 @@ export const createFabricIssueSchema = z.object({
   /// Excel: "Name" - the person issuing, from Employee Master where possible.
   issuedByEmployeeId: uuid.nullish(),
   issuedByName: optionalText(120),
+  /// Who the fabric is handed to - the cutting contractor, for a cutting issue.
+  issuedToName: optionalText(120),
 
   /// Excel: "Fabric Qty Issued" (Manual). The one number the storeman types.
   fabricQtyIssued: decimal('Issue quantity', { min: 0, allowZero: false }),
@@ -131,9 +135,39 @@ export const createFabricIssueSchema = z.object({
 
   /// Which store the fabric comes out of (-> L_StockLocation).
   location: optionalText(80),
+  /**
+   * Only when this roll's shade or dye lot differs from the one the cutting
+   * line was started on. The reason IS the override - without it the issue is
+   * refused - and it is stored on the issue. See domain/shade.js.
+   */
+  shadeMixReason: optionalText(1000),
+  /// When the fabric is wanted back / the work done. Optional.
+  deliveryDate: isoDate.nullish(),
   /// Excel: "Remarks" (Text)
   remarks: optionalText(2000),
 });
+
+/**
+ * Several rolls issued in one go.
+ *
+ * Everything but the roll and its quantity is shared - one order, one purpose,
+ * one challan line or job worker, one issuer. Each roll still becomes its own
+ * issue; see `createBatch()`. The roll's attributes are always copied from the
+ * roll, so the per-issue overrides are not offered here.
+ */
+export const createFabricIssueBatchSchema = createFabricIssueSchema
+  .omit({ issueNo: true, rollId: true, fabricQtyIssued: true, fabricName: true, colorCode: true, uom: true })
+  .extend({
+    rolls: z
+      .array(
+        z.object({
+          rollId: uuid,
+          fabricQtyIssued: decimal('Issue quantity', { min: 0, allowZero: false }),
+        }),
+      )
+      .min(2, 'A batch is two rolls or more - issue a single roll on its own.')
+      .max(30, 'At most 30 rolls in one batch.'),
+  });
 
 /**
  * Editing an issue.
@@ -144,8 +178,11 @@ export const createFabricIssueSchema = z.object({
  */
 export const updateFabricIssueSchema = z.object({
   issueDate: isoDate.optional(),
+  deliveryDate: isoDate.nullish(),
   fabricName: optionalText(120),
   colorCode: optionalText(60),
+  /// Fills in the receiver on an issue posted before it was asked.
+  issuedToName: optionalText(120),
   // `status` moves through POST /fabric-issues/:id/status, checked against
   // the fulfilment transition table.
   remarks: optionalText(2000),
@@ -163,6 +200,12 @@ export const previewFabricIssueSchema = z.object({
   fabricQtyIssued: decimal('Issue quantity', { min: 0 }).optional(),
   purpose: issuePurpose.optional(),
   location: optionalText(80),
+  /// When given, the preview also says whether this roll matches the shade
+  /// and dye lot the line was started on.
+  cuttingChallanLineId: uuid.nullish(),
+  /// In a batch, the rolls posting ahead of this one, in order - they count as
+  /// already on the line for the shade check.
+  batchRollIds: z.array(uuid).max(30).optional(),
 });
 
 /** The roll picker: one call, everything a phone needs to render a list. */
@@ -203,7 +246,30 @@ const jobWorkBody = z.object({
   /// and never defaulted.
   process: jobProcess,
 
-  rollId: uuid,
+  /// C16 - THE ROLLS THIS JOB COVERS.
+  ///
+  /// A dyeing lot is several rolls going to one vendor on one despatch. Supply
+  /// `rolls`, or the single `rollId` + `qty` pair below - jobWork.service.js
+  /// resolves both through one path, so there is one place that decides what a
+  /// job covers. The pair is what a single-roll job still posts and what every
+  /// job raised before C16 was created from.
+  ///
+  /// There is no per-roll shrinkage tolerance: the tolerance is the vendor's
+  /// and the process's, frozen once on the header, and a roll cannot contract
+  /// for its own.
+  rolls: z
+    .array(
+      z.object({
+        rollId: uuid,
+        qty: decimal('Quantity', { min: 0, allowZero: false }),
+        remarks: optionalText(2000),
+      }),
+    )
+    .min(1, 'A job work order needs at least one roll')
+    .max(100, 'A job work order cannot hold more than 100 rolls')
+    .optional(),
+
+  rollId: uuid.optional(),
   vendorId: uuid,
 
   /// Fabric characteristics. Left blank they are copied from the roll.
@@ -218,7 +284,9 @@ const jobWorkBody = z.object({
   address: optionalText(2000),
   pinCode: optionalText(12),
 
-  qty: decimal('Quantity', { min: 0, allowZero: false }),
+  /// C16: the single-roll form. With `rolls` the header quantity is their sum
+  /// and this is ignored - the service never reads a typed total.
+  qty: decimal('Quantity', { min: 0, allowZero: false }).optional(),
   uom: optionalText(20),
   rate: decimal('Rate', { min: 0 }),
 
@@ -232,10 +300,15 @@ const jobWorkBody = z.object({
   fabricIssueId: uuid.nullish(),
   orderId: uuid.nullish(),
   styleId: uuid.nullish(),
+  /// When the job worker is to send the fabric back. Optional.
+  deliveryDate: isoDate.nullish(),
   remark: optionalText(2000),
 });
 
-export const createJobWorkSchema = jobWorkBody;
+export const createJobWorkSchema = jobWorkBody.refine(
+  (d) => (d.rolls?.length ?? 0) > 0 || (Boolean(d.rollId) && d.qty != null),
+  { message: 'A job work order needs at least one roll and a quantity', path: ['rolls'] },
+);
 /**
  * Editing a job. `status` is absent: a job moves to COMPLETED when the last
  * of its fabric comes back, which the return endpoint works out - not when
@@ -259,6 +332,11 @@ export const setJobWorkStatusSchema = z.object({
 export const receiveJobWorkSchema = z.object({
   receiptNo: optionalText(40),
   receiptDate: isoDate.optional(),
+  /// C16 - WHICH ROLL IS COMING BACK. Optional, because a single-roll job has
+  /// only one answer and every caller that predates C16 omits it. A multi-roll
+  /// job is refused without it rather than guessing: shrinkage is measured per
+  /// roll, and guessing would post the return against the wrong balance.
+  rollId: uuid.optional(),
   qtyReceived: decimal('Received quantity', { min: 0, allowZero: false }),
   /// Where the returned fabric is being put back (-> L_StockLocation).
   location: optionalText(80),
@@ -279,6 +357,10 @@ export const receiveJobWorkSchema = z.object({
    * report exists.
    */
   requireScrutiny: z.coerce.boolean().optional(),
+  /// The job worker's lot number for this return - from their challan.
+  dyeLot: optionalText(40),
+  /// The shade band, if it was graded on arrival.
+  shade: optionalText(20),
   remarks: optionalText(2000),
 });
 
@@ -470,7 +552,7 @@ export const createPlanApprovalSchema = z.object({
   /// from the order, which names exactly one style.
   styleId: uuid.nullish(),
   /// Excel: "Container No" (Auto -> L_ContainerNo)
-  containerNo: optionalText(40),
+  containerNo: requiredText(40, 'Container No'),
   /// C7 - the three plans, presented together for one signature.
   plans: z.array(planApprovalLineSchema).max(3).optional(),
   /// Excel: "Prepared By", e.g. "Vinay ji (GM)"
@@ -484,7 +566,7 @@ export const createPlanApprovalSchema = z.object({
 export const updatePlanApprovalSchema = z.object({
   submittedDate: isoDate.optional(),
   styleId: uuid.nullish(),
-  containerNo: optionalText(40),
+  containerNo: requiredText(40, 'Container No').optional(),
   preparedBy: z.string().trim().min(1).max(120).optional(),
   submittedTo: z.string().trim().min(1).max(120).optional(),
   planningId: uuid.nullish(),
@@ -533,7 +615,7 @@ export const rectifyPlanApprovalSchema = z.object({
   approvalNo: optionalText(40),
   submittedDate: isoDate.optional(),
   styleId: uuid.nullish(),
-  containerNo: optionalText(40),
+  containerNo: requiredText(40, 'Container No'),
   /**
    * C7 - the three plans on the successor version.
    *
@@ -587,40 +669,17 @@ const cuttingIssueBody = z.object({
 
   /// Excel: "Planned Cutting" (Auto, from the approved plan).
   plannedCutting: decimal('Planned cutting', { min: 0 }).optional(),
-  /// Excel: "Firm Name" (-> L_StitchingUnit) - the receiving unit.
-  firmName: requiredText(120, 'Firm / unit'),
+  /// Excel: "Firm Name" (-> L_StitchingUnit) - the receiving unit. No longer
+  /// asked for: the business does not track cutting by unit. Stored as '' when
+  /// absent, since the column predates that and is NOT NULL.
+  firmName: optionalText(120),
   /// Excel: "Unit wise Cutting Pcs to be issued" (Auto, from the plan).
   unitWiseCuttingPcsToBeIssued: decimal('Unit-wise pieces', { min: 0 }).optional(),
   /// Excel: "Cutting Pcs Issued" (Manual).
   cuttingPcsIssued: decimal('Good pieces issued to stitching', { min: 0 }),
   cuttingPcsDamaged: decimal('Cut pieces damaged', { min: 0 }).optional(),
-  /// Excel: "Handle issued" (Manual).
+  /// Excel: "Handle issued" (Manual). Always typed.
   handleIssued: decimal('Handle issued', { min: 0 }).optional(),
-
-  /**
-   * C6 - THE FABRIC EQUATION.
-   *
-  *     issuedQty = consumedQty + remainderQty + wastageQty + fabricDamageQty
-   *
-   * All four are optional HERE and all four are required to POST. A supervisor
-   * fills these in as the count comes off the table, and refusing a
-   * half-entered draft would stop them saving work in progress. The balance is
-   * enforced by the REMAINDER_RECONCILES check at posting and by the
-   * cutting_issues_remainder_reconciles CHECK constraint on every write.
-   *
-   * WASTAGE IS TYPED, NEVER INFERRED. Deriving it as the leftover would make
-   * the equation balance by construction and check nothing at all.
-   */
-  issuedQty: decimal('Fabric issued to the cutting floor', { min: 0 }).optional(),
-  consumedQty: decimal('Fabric consumed', { min: 0 }).optional(),
-  remainderQty: decimal('Remainder returned', { min: 0 }).optional(),
-  wastageQty: decimal('Wastage', { min: 0 }).optional(),
-  fabricDamageQty: decimal('Fabric damaged', { min: 0 }).optional(),
-  fabricUom: optionalText(20),
-
-  /// Excel: "Container No" (-> L_ContainerNo).
-  containerNo: optionalText(40),
-  remarks: optionalText(2000),
 
   /**
    * Thread, labels and other trims sent to the unit with the cut pieces -
@@ -639,10 +698,40 @@ const cuttingIssueBody = z.object({
     .max(30, 'At most 30 accessory lines')
     .optional(),
 
+  /**
+   * C6 - THE FABRIC EQUATION.
+   *
+  *     issuedQty = consumedQty + remainderQty + remnantQty + wastageQty + fabricDamageQty
+   *
+   * All four are optional HERE and all four are required to POST. A supervisor
+   * fills these in as the count comes off the table, and refusing a
+   * half-entered draft would stop them saving work in progress. The balance is
+   * enforced by the REMAINDER_RECONCILES check at posting and by the
+   * cutting_issues_remainder_reconciles CHECK constraint on every write.
+   *
+   * WASTAGE IS TYPED, NEVER INFERRED. Deriving it as the leftover would make
+   * the equation balance by construction and check nothing at all.
+   */
+  issuedQty: decimal('Fabric issued to the cutting floor', { min: 0 }).optional(),
+  consumedQty: decimal('Fabric consumed', { min: 0 }).optional(),
+  remainderQty: decimal('Remainder returned', { min: 0 }).optional(),
+  /** End-bits kept as remnants - booked back as a short roll at REMNANT STORE. */
+  remnantQty: decimal('Remnants', { min: 0 }).optional(),
+  wastageQty: decimal('Wastage', { min: 0 }).optional(),
+  fabricDamageQty: decimal('Fabric damaged', { min: 0 }).optional(),
+  fabricUom: optionalText(20),
+
+  /// Excel: "Container No" (-> L_ContainerNo).
+  containerNo: optionalText(40),
+  remarks: optionalText(2000),
+
   /// The four documents the nine checks verify against.
   planningId: uuid.nullish(),
   planApprovalId: uuid.nullish(),
   fabricIssueId: uuid.nullish(),
+  /// Every fabric issue the pieces were cut from, when there are several.
+  /// Takes the place of `fabricIssueId`; the first becomes it.
+  fabricIssueIds: z.array(uuid).max(50).optional(),
   /// An approved excess authorisation, where the challan cuts more than the
   /// plan permits. Checks 8 and 9.
   excessApprovalId: uuid.nullish(),
@@ -676,6 +765,7 @@ export const previewCuttingIssueSchema = z.object({
   planningId: uuid.nullish(),
   planApprovalId: uuid.nullish(),
   fabricIssueId: uuid.nullish(),
+  fabricIssueIds: z.array(uuid).max(50).optional(),
   excessApprovalId: uuid.nullish(),
   containerNo: optionalText(40),
   firmName: optionalText(120),

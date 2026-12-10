@@ -12,6 +12,7 @@ import { z } from 'zod';
 import {
   decimal,
   email,
+  fraction,
   listQuery,
   optionalText,
   requiredText,
@@ -23,8 +24,6 @@ const dropdown = (max = 80) => optionalText(max);
 const requiredDropdown = (max, label) => requiredText(max, label);
 
 // --- List Master -----------------------------------------------------------
-
-export const masterListQuery = listQuery;
 
 export const createMasterListSchema = z.object({
   code: z
@@ -72,6 +71,14 @@ const buyerAddressSchema = z.object({
   address: requiredText(1000, 'Address'),
   country: optionalText(80),
 });
+
+/** A whole count from 1 to 1000; blank or null leaves it as it is. */
+function packCount(label) {
+  return z
+    .union([z.literal(''), z.null(), z.coerce.number().int(`${label} must be a whole number`).min(1, `${label} must be at least 1`).max(1000)])
+    .optional()
+    .transform((v) => (v === '' || v === null ? undefined : v));
+}
 
 export const createBuyerSchema = z.object({
   /*
@@ -210,10 +217,12 @@ const bomLineSchema = z
      * silently zero. The reasoning holds; the refusal was in the wrong place.
      * `requirementFor()` already treats a per-piece figure of <= 0 as NO
      * REQUIREMENT rather than as a requirement of nothing - it returns
-     * NO_UTILISATION naming this very line - and `assertRequirement()` turns
-     * that into a refusal on the purchase order and the cutting challan. So a
-     * zero here is not silent: it stops the two documents that would otherwise
-     * be bounded by a number nobody has worked out.
+     * NO_UTILISATION naming this very line. So a zero here is never read as
+     * "this style consumes none of it".
+     *
+     * It no longer STOPS the purchase order either: see REPORTED_NOT_REFUSED
+     * in domain/requirement.js. Such a line is bought unbounded and recorded
+     * as unbounded. Nothing but this figure being filled in restores the cap.
      *
      * What the old rule actually prevented was REGISTERING a style before its
      * sampling decided the average, which forced somebody to invent a figure -
@@ -227,7 +236,17 @@ const bomLineSchema = z
     qtyPerPc: decimal('Qty per piece', { min: 0 }).optional(),
     /** C9 - the day this figure starts applying. Defaults to today. */
     effectiveFrom: z.coerce.date().optional(),
-    wastagePct: decimal('Wastage %', { min: 0 }).default('0'),
+    /**
+     * A FRACTION, like every other percentage in this system: 0.02 is 2%.
+     *
+     * It used `decimal({ min: 0 })`, which has no upper bound - so "5" for five
+     * percent passed validation, reached the database, and died against
+     * `style_bom_lines_wastage_range` (>= 0 AND < 1) with a constraint name
+     * instead of a sentence. `fraction()` is the helper every other
+     * fraction-stored percentage uses, and it refuses the same values the
+     * column does, one layer earlier, saying what the figure should look like.
+     */
+    wastagePct: fraction('Wastage %').default('0'),
     hsnCode: optionalText(20),
     remarks: optionalText(2000),
   })
@@ -267,6 +286,40 @@ const bomLineSchema = z
     };
   });
 
+/**
+ * A tech-pack measurement: positive, or blank.
+ *
+ * Blank is NULL, not zero - a bag of zero height is an empty cell that got
+ * coerced, and `styles_dimensions_positive` would refuse it with a constraint
+ * name. Refused here with a sentence instead.
+ */
+const measurement = (label) =>
+  z
+    .union([z.literal(''), z.null(), decimal(label, { min: 0, allowZero: false, max: 1e8 })])
+    .optional()
+    .transform((v) => (v === '' ? null : v));
+
+/**
+ * One panel of the bag. The component TYPE is closed because two rules read
+ * it (handles are counted apart); the NAME is the tech pack's own wording.
+ */
+export const styleComponentSchema = z.object({
+  componentType: z.enum(
+    ['FRONT_PANEL', 'BACK_PANEL', 'GUSSET', 'BASE', 'HANDLE', 'STRAP', 'POCKET', 'FLAP', 'LINING', 'OTHER'],
+    { errorMap: () => ({ message: 'Choose what kind of panel this is' }) },
+  ),
+  name: requiredText(80, 'Panel name'),
+  piecesPerBag: z.coerce
+    .number({ invalid_type_error: 'Pieces per bag must be a whole number' })
+    .int('Pieces per bag must be a whole number')
+    .min(1, 'A bag needs at least one of every panel it lists')
+    .max(40, 'Pieces per bag cannot be more than 40'),
+  cutLength: measurement('Cut length'),
+  cutWidth: measurement('Cut width'),
+  bomLineNo: z.coerce.number().int().positive().optional().nullable(),
+  remarks: optionalText(500),
+});
+
 export const createStyleSchema = z.object({
   styleNo: requiredText(40, 'Style number'),
   styleDescription: requiredText(200, 'Style description'),
@@ -291,10 +344,10 @@ export const createStyleSchema = z.object({
   colorCode: dropdown(60),
   /**
    * Zero means the sampling has not decided it yet. See the BOM line's
-   * avgUtilisationPerPiece above: the guard that matters lives in
-   * requirementFor(), which refuses to compute against <= 0, so a style can be
-   * registered before its average is known without that gap reaching a
-   * purchase order or a cutting challan unannounced.
+   * avgUtilisationPerPiece above: requirementFor() refuses to COMPUTE against
+   * <= 0, so a style can be registered before its average is known and the
+   * gap is never mistaken for a requirement of nothing. The purchase order is
+   * no longer refused over it - it is recorded as unbounded instead.
    */
   avgFabricUtilizationPerPc: decimal('Average fabric utilisation', { min: 0 }),
   avgUtilizationUom: requiredDropdown(20, 'Utilisation UOM').default('Mtrs'),
@@ -344,10 +397,46 @@ export const createStyleSchema = z.object({
       }
       return n;
     }),
+  /**
+   * Phase 2 - pieces one tailor should stitch in an hour on this style.
+   * Blank clears it (same reason as qtyPerCarton above: an empty imported
+   * cell means "clear", not zero). Above zero when given.
+   */
+  hourlyTarget: z
+    .union([z.literal(''), z.null(), decimal('Hourly target', { allowZero: false, max: 100000 })])
+    .optional()
+    .transform((v) => (v === '' ? null : v)),
+  /**
+   * Phase 6 - bags (one piece each) to a packet, and packets to a carton.
+   * Blank keeps what the style has; a new style starts at 10 and 10.
+   */
+  bagsPerPacket: packCount('Bags per packet'),
+  packetsPerCarton: packCount('Packets per carton'),
   imageRef: optionalText(200),
   status: statusActive.default('ACTIVE'),
   remarks: optionalText(2000),
+
+  // --- The tech pack -------------------------------------------------------
+  bagLength: measurement('Length'),
+  bagWidth: measurement('Width'),
+  bagHeight: measurement('Height'),
+  gussetWidth: measurement('Gusset'),
+  handleDrop: measurement('Handle drop'),
+  strapLength: measurement('Strap length'),
+  dimensionUom: z.enum(['cm', 'inch'], {
+    errorMap: () => ({ message: 'Measurements are in cm or inch' }),
+  }).optional(),
+  closure: dropdown(60),
+  lining: dropdown(60),
+  printPlacement: optionalText(1000),
+  artworkVersion: optionalText(40),
+
   bom: z.array(bomLineSchema).default([]),
+  /**
+   * The panel list. Optional and NOT defaulted: an update that leaves it out
+   * keeps the panels the style already has, and `[]` clears them on purpose.
+   */
+  components: z.array(styleComponentSchema).max(40).optional(),
 });
 
 export const updateStyleSchema = createStyleSchema.partial();

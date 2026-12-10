@@ -12,8 +12,8 @@ import { useAuth } from '../../context/AuthContext.jsx';
 import { orders as ordersApi } from '../../services/erp.js';
 import {
   Alert,
+  CollapsibleField,
   ConfirmDialog,
-  EnumSelect,
   Field,
   Modal,
   PageHeader,
@@ -25,24 +25,15 @@ import {
 import OrderForm from './OrderForm.jsx';
 import { fmtDate, fmtDateTime, fmtPctFromFraction } from '../../utils/format.js';
 import TableWrap from '../../components/TableWrap.jsx';
+import { TrailTable } from '../../components/workflow.jsx';
+import { Detail, DetailSection, DetailSections, DocTitle, Figure, Figures } from '../shared/Detail.jsx';
 
 
 const fmtQty = (v) => (v === null || v === undefined ? '-' : Number(v).toLocaleString());
-
-const EXCESS_BADGE = {
-  NOT_REQUIRED: 'badge-inactive',
-  PENDING: 'badge-pending',
-  APPROVED: 'badge-approved',
-  REJECTED: 'badge-rejected',
-};
-
-const STATUS_OPTIONS = [
-  { value: 'PENDING', label: 'Pending' },
-  { value: 'IN_PROGRESS', label: 'In Progress' },
-  { value: 'COMPLETED', label: 'Completed' },
-  { value: 'ON_HOLD', label: 'On Hold' },
-  { value: 'CANCELLED', label: 'Cancelled' },
-];
+const fmtMoney = (v, currency) =>
+  v === null || v === undefined || v === ''
+    ? null
+    : `${Number(v).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}${currency ? ` ${currency}` : ''}`;
 
 export default function OrderDetail() {
   const { id } = useParams();
@@ -57,6 +48,7 @@ export default function OrderDetail() {
   const [amending, setAmending] = useState(false);
   const [deciding, setDeciding] = useState(null); // 'approve' | 'reject'
   const [deleting, setDeleting] = useState(false);
+  const [pricing, setPricing] = useState(false);
 
   const canEdit = can('BUYER_ORDER.EDIT');
   // F-10: the permission says what this ROLE may do; `canApprove` from the
@@ -79,19 +71,6 @@ export default function OrderDetail() {
 
   useEffect(() => { load(); }, [load]);
 
-  async function changeStatus(status) {
-    setBusy(true);
-    try {
-      await ordersApi.setStatus(id, status);
-      setBanner({ kind: 'success', text: `Status changed to ${status.replace('_', ' ').toLowerCase()}.` });
-      await load();
-    } catch (e) {
-      setBanner({ kind: 'error', text: e.message });
-    } finally {
-      setBusy(false);
-    }
-  }
-
   async function doDelete() {
     setBusy(true);
     try {
@@ -109,7 +88,7 @@ export default function OrderDetail() {
     return (
       <div className="card">
         <div className="loading-row">
-          <Spinner label="Loading order..." />
+          <Spinner label="Loading order…" />
         </div>
       </div>
     );
@@ -122,7 +101,11 @@ export default function OrderDetail() {
   return (
     <>
       <PageHeader
-        title={`Order ${order.orderNo}`}
+        title={
+          <DocTitle no={order.orderNo}>
+            <StatusBadge status={order.status} />
+          </DocTitle>
+        }
         actions={
           <>
             <button type="button" className="btn" onClick={() => navigate('/orders')}>
@@ -196,46 +179,97 @@ export default function OrderDetail() {
         </Alert>
       )}
 
-      {/* --- Order details ------------------------------------------------- */}
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div className="card-header">Order</div>
-        <div className="card-body">
-          <div className="form-grid">
-            <Detail label="Order No" value={order.orderNo} mono />
-            <Detail label="Order Date" value={fmtDate(order.orderDate)} />
-            <Detail label="Buyer Delivery Date" value={fmtDate(order.buyerDeliveryDate)} />
-            <Detail label="Buyer" value={`${order.buyer?.buyerName} (${order.buyer?.buyerCode})`} />
-            <Detail label="Style No" value={order.style?.styleNo} mono />
-            <Detail label="Item Description" value={order.itemDescription} />
-            <Detail label="Color Code" value={order.colorCode} />
-            <Detail label="Size Group" value={order.sizeGroup} />
-            <Detail label="Currency" value={order.currency} />
-            <Detail label="Ship Mode" value={order.shipMode} />
-            <Detail label="Bill To" value={order.billTo} className="span-2" />
-            <Detail label="Ship To" value={order.shipTo} className="span-2" />
-            {order.excessJustification && (
-              <Detail label="Excess Justification" value={order.excessJustification} className="span-2" />
-            )}
-            {order.remarks && <Detail label="Remarks" value={order.remarks} className="span-2" />}
-          </div>
+      <Figures>
+        <Figure label="Order qty" value={fmtQty(order.orderQty)} unit="pcs" />
+        <Figure
+          label="Excess"
+          value={order.excessPct != null ? fmtPctFromFraction(order.excessPct) : null}
+          tone={excessPending ? 'warn' : undefined}
+        />
+        <Figure label="Effective qty" value={fmtQty(order.effectiveQty)} unit="pcs" />
+        <Figure label="Order value" value={fmtMoney(order.orderValue)} unit={order.currency} />
+        <Figure label="Buyer delivery" value={fmtDate(order.buyerDeliveryDate)} />
+      </Figures>
 
-          {!editable.canEditStructural && usage.total > 0 && (
-            <p className="faint" style={{ fontSize: 12, marginBottom: 0 }}>
-              Quantity, style, buyer, colour, size group and excess are locked: this order already
-              has {editable.lockedBy.join(', ')}. Use <strong>Amend</strong> to change them with a
-              recorded reason.
-            </p>
+      <DetailSections>
+        <DetailSection title="Order">
+          <Detail label="Order date" value={fmtDate(order.orderDate)} />
+          <Detail label="Buyer" value={order.buyer?.buyerName} sub={order.buyer?.buyerCode} />
+          <Detail label="Style No" value={order.style?.styleNo} mono />
+          <Detail label="Item description" value={order.itemDescription} />
+          <Detail label="Color code" value={order.colorCode} />
+          <Detail label="Size group" value={order.sizeGroup} />
+          {order.excessJustification && (
+            <Detail label="Excess justification" value={order.excessJustification} className="span-2" />
+          )}
+          {order.remarks && <Detail label="Remarks" value={order.remarks} className="span-2" />}
+        </DetailSection>
+        <DetailSection title="Shipping">
+          <Detail label="Currency" value={order.currency} />
+          <Detail label="Ship mode" value={order.shipMode} />
+          <Detail label="Container No" value={order.containerNo} mono />
+          <Detail label="Bill to" value={order.billTo} className="span-2" />
+          <Detail label="Ship to" value={order.shipTo} className="span-2" />
+        </DetailSection>
+      </DetailSections>
+
+      {/* --- Commercial ---------------------------------------------------- */}
+      <div className="card" style={{ marginBottom: 16 }}>
+        <div className="card-header">
+          <span>Commercial</span>
+          {canEdit && order.status !== 'CANCELLED' && (
+            <button type="button" className="btn btn-sm" onClick={() => setPricing(true)}>
+              Edit prices &amp; terms
+            </button>
           )}
         </div>
+        <div className="card-body">
+          <div className="form-grid detail-grid">
+            <Detail label="Buyer PO No" value={order.buyerPoNo} mono />
+            <Detail label="Buyer PO Date" value={fmtDate(order.buyerPoDate)} />
+            <Detail label="Ex-Factory Date" value={fmtDate(order.exFactoryDate)} />
+            <Detail
+              label={`Order Value${order.currency ? ` (${order.currency})` : ''}`}
+              value={
+                fmtMoney(order.orderValue) ??
+                (order.pricePending ? 'Not every line is priced yet' : null)
+              }
+            />
+            <Detail label="Order Value (INR)" value={fmtMoney(order.orderValueInr)} />
+          </div>
+        </div>
+        <TableWrap>
+          <table className="data">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Style</th>
+                <th>Color</th>
+                <th className="num">Order qty</th>
+                <th className="num">Unit price</th>
+                <th className="num">Line value</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(order.lines ?? []).map((l) => (
+                <tr key={l.id}>
+                  <td>{l.lineNo}</td>
+                  <td className="mono">{l.style?.styleNo}</td>
+                  <td>{l.colorCode ?? '-'}</td>
+                  <td className="num">{fmtQty(l.orderQty)}</td>
+                  <td className="num">{l.unitPrice != null ? Number(l.unitPrice).toFixed(4) : <span className="faint">unpriced</span>}</td>
+                  <td className="num">{fmtMoney(l.lineValue) ?? '-'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </TableWrap>
       </div>
 
       {/* --- Requirement -------------------------------------------------- */}
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="card-header">
           <span>Material requirement</span>
-          <span className="faint" style={{ fontWeight: 400, fontSize: 12 }}>
-            from the Style BOM · calculated by the server
-          </span>
         </div>
         <TableWrap>
           <table className="data">
@@ -347,41 +381,7 @@ export default function OrderDetail() {
       {/* --- Trail --------------------------------------------------------- */}
       <div className="card">
         <div className="card-header">Approval &amp; amendment trail</div>
-        <TableWrap>
-          <table className="data">
-            <thead>
-              <tr>
-                <th>#</th>
-                <th>When</th>
-                <th>Action</th>
-                <th>From &rarr; To</th>
-                <th>By</th>
-                <th>Remarks</th>
-              </tr>
-            </thead>
-            <tbody>
-              {approvals.map((a) => (
-                <tr key={a.id}>
-                  <td className="faint">{a.sequenceNo}</td>
-                  <td className="nowrap">{fmtDateTime(a.actedAt)}</td>
-                  <td>{a.action.replace(/_/g, ' ')}</td>
-                  <td className="muted">
-                    {a.fromStatus ?? '-'} &rarr; {a.toStatus ?? '-'}
-                  </td>
-                  <td>{a.actedByName ?? '-'}</td>
-                  <td className="muted">{a.remarks ?? '-'}</td>
-                </tr>
-              ))}
-              {approvals.length === 0 && (
-                <tr>
-                  <td colSpan={6} className="muted" style={{ padding: 20 }}>
-                    Nothing recorded yet.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </TableWrap>
+        <TrailTable history={approvals} />
         {amendments.length > 0 && (
           <div className="card-body">
             <div className="fieldset-title">Amendments</div>
@@ -428,6 +428,18 @@ export default function OrderDetail() {
         />
       )}
 
+      {pricing && (
+        <PricingDialog
+          order={order}
+          onCancel={() => setPricing(false)}
+          onDone={async () => {
+            setPricing(false);
+            setBanner({ kind: 'success', text: 'Prices and terms saved.' });
+            await load();
+          }}
+        />
+      )}
+
       {deciding && (
         <ExcessDecisionDialog
           order={order}
@@ -456,14 +468,124 @@ export default function OrderDetail() {
   );
 }
 
-function Detail({ label, value, mono, className = '' }) {
+
+/**
+ * Prices each line and sets the commercial terms. Open after the order's
+ * structure has locked, because a price does not change what is cut or bought.
+ * The values are the server's: only prices and terms are sent.
+ */
+function PricingDialog({ order, onCancel, onDone }) {
+  const [prices, setPrices] = useState(() =>
+    Object.fromEntries((order.lines ?? []).map((l) => [l.id, l.unitPrice != null ? String(Number(l.unitPrice)) : ''])),
+  );
+  const asInput = (v) => (v ? String(v).slice(0, 10) : '');
+  const [terms, setTerms] = useState({
+    buyerPoNo: order.buyerPoNo ?? '',
+    buyerPoDate: asInput(order.buyerPoDate),
+    exFactoryDate: asInput(order.exFactoryDate),
+    priceTerms: order.priceTerms ?? '',
+    paymentTerms: order.paymentTerms ?? '',
+  });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const set = (k) => (e) => setTerms((t) => ({ ...t, [k]: e.target.value }));
+
+  const total = (order.lines ?? []).reduce(
+    (acc, l) => (acc === null || prices[l.id] === '' ? null : acc + Number(l.orderQty) * Number(prices[l.id])),
+    0,
+  );
+
+  async function submit() {
+    setBusy(true);
+    setError('');
+    try {
+      await ordersApi.setPricing(order.id, {
+        buyerPoNo: terms.buyerPoNo,
+        buyerPoDate: terms.buyerPoDate || null,
+        exFactoryDate: terms.exFactoryDate || null,
+        priceTerms: terms.priceTerms,
+        paymentTerms: terms.paymentTerms,
+        lines: (order.lines ?? []).map((l) => ({ id: l.id, unitPrice: prices[l.id] === '' ? null : prices[l.id] })),
+      });
+      onDone();
+    } catch (e) {
+      setError(e.message);
+      setBusy(false);
+    }
+  }
+
   return (
-    <div className={`field ${className}`}>
-      <label>{label}</label>
-      <div className={mono ? 'mono' : ''} style={{ paddingTop: 2 }}>
-        {value || <span className="faint">-</span>}
+    <Modal
+      title={`Prices & terms - ${order.orderNo}`}
+      size="wide"
+      onClose={onCancel}
+      footer={
+        <>
+          <button type="button" className="btn" onClick={onCancel} disabled={busy}>
+            Cancel
+          </button>
+          <button type="button" className="btn btn-primary" onClick={submit} disabled={busy}>
+            {busy ? 'Saving…' : 'Save'}
+          </button>
+        </>
+      }
+    >
+      <div className="modal-body">
+        <Alert kind="error">{error}</Alert>
+        <div className="form-grid">
+          <Field label="Buyer PO No">
+            <TextInput value={terms.buyerPoNo} onChange={set('buyerPoNo')} />
+          </Field>
+          <Field label="Buyer PO Date">
+            <TextInput type="date" value={terms.buyerPoDate} onChange={set('buyerPoDate')} />
+          </Field>
+          <Field label="Ex-Factory Date" hint="On or before the buyer delivery date.">
+            <TextInput type="date" value={terms.exFactoryDate} onChange={set('exFactoryDate')} />
+          </Field>
+        </div>
+        <TableWrap>
+          <table className="data">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Style</th>
+                <th className="num">Order qty</th>
+                <th className="num">Unit price ({order.currency ?? '-'})</th>
+                <th className="num">Value</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(order.lines ?? []).map((l) => (
+                <tr key={l.id}>
+                  <td>{l.lineNo}</td>
+                  <td className="mono">{l.style?.styleNo}{l.colorCode ? `, ${l.colorCode}` : ''}</td>
+                  <td className="num">{fmtQty(l.orderQty)}</td>
+                  <td className="num">
+                    <TextInput
+                      type="number"
+                      min="0"
+                      step="0.0001"
+                      aria-label={`Unit price line ${l.lineNo}`}
+                      value={prices[l.id]}
+                      onChange={(e) => setPrices((p) => ({ ...p, [l.id]: e.target.value }))}
+                      style={{ maxWidth: 140, textAlign: 'right' }}
+                    />
+                  </td>
+                  <td className="num">
+                    {prices[l.id] === '' ? '-' : fmtMoney(Number(l.orderQty) * Number(prices[l.id]))}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </TableWrap>
+        <p className="faint" style={{ fontSize: 12 }}>
+          {total === null
+            ? 'The order value is shown once every line has a price.'
+            : `Order value ${fmtMoney(total, order.currency)} - the server stores its own calculation.`}
+        </p>
       </div>
-    </div>
+    </Modal>
   );
 }
 
@@ -513,7 +635,7 @@ function ExcessDecisionDialog({ order, mode, onCancel, onDone }) {
             onClick={submit}
             disabled={busy || (!approving && text.trim().length < 3)}
           >
-            {busy ? 'Working...' : approving ? 'Approve' : 'Reject'}
+            {busy ? 'Working…' : approving ? 'Approve' : 'Reject'}
           </button>
         </>
       }
@@ -544,12 +666,11 @@ function ExcessDecisionDialog({ order, mode, onCancel, onDone }) {
                 onChange={(e) => setPct(e.target.value)}
               />
             </Field>
-            <p className="faint" style={{ fontSize: 12 }}>
-              The new effective quantity is calculated by the server when you approve.
-            </p>
-            <Field label="Remarks">
-              <TextArea rows={2} value={text} onChange={(e) => setText(e.target.value)} />
-            </Field>
+            <CollapsibleField>
+              <Field label="Remarks">
+                <TextArea rows={2} value={text} onChange={(e) => setText(e.target.value)} />
+              </Field>
+            </CollapsibleField>
           </>
         ) : (
           <Field label="Reason" required>
@@ -608,7 +729,7 @@ function AmendDialog({ order, onCancel, onDone }) {
             onClick={submit}
             disabled={busy || form.reason.trim().length < 5}
           >
-            {busy ? 'Recording...' : 'Record amendment'}
+            {busy ? 'Recording…' : 'Record amendment'}
           </button>
         </>
       }
@@ -616,8 +737,7 @@ function AmendDialog({ order, onCancel, onDone }) {
       <div className="modal-body">
         <Alert kind="error">{error}</Alert>
         <Alert kind="warning">
-          This order is locked by downstream documents. An amendment records what changed and why,
-          and returns any approved excess to the Director.
+          Locked by downstream documents. An approved excess returns to the Director.
         </Alert>
 
         <Field label="Reason for the amendment" required hint="At least 5 characters.">
@@ -731,7 +851,7 @@ function MeasurementSheets({ orderId, canEdit }) {
       <div className="card-body">
         {error && <Alert kind="error">{error}</Alert>}
 
-        {rows === null && <Spinner label="Loading attachments..." />}
+        {rows === null && <Spinner label="Loading attachments…" />}
 
         {rows !== null && rows.length === 0 && (
           <p className="muted" style={{ margin: 0 }}>

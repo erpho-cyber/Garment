@@ -70,7 +70,7 @@ if (live) {
 }
 
 const TAG = `APPRV-${Date.now()}`;
-const made = { quotations: [] };
+const made = { quotations: [], headers: [] };
 let vendorId = null;
 
 if (live) {
@@ -84,6 +84,7 @@ after(async () => {
       where: { documentType: 'VENDOR_QUOTATION', documentId: { in: made.quotations } },
     });
     await prisma.vendorQuotation.deleteMany({ where: { id: { in: made.quotations } } });
+    await prisma.vendorQuotationHeader.deleteMany({ where: { id: { in: made.headers } } });
   }
   await prisma.$disconnect();
 });
@@ -92,9 +93,19 @@ after(async () => {
  * A quotation sitting at PENDING_APPROVAL, raised by nobody in particular so
  * that maker-checker does not refuse the approval before the race is reached.
  */
+/** Multi-line: every quotation line belongs to a quote document. */
+async function quoteHeader(quotationNo) {
+  const h = await prisma.vendorQuotationHeader.create({
+    data: { quotationNo, quotationDate: new Date(), vendorId },
+  });
+  made.headers.push(h.id);
+  return h.id;
+}
+
 async function pendingQuotation(suffix) {
   const q = await prisma.vendorQuotation.create({
     data: {
+      headerId: await quoteHeader(`${TAG}-${suffix}`),
       quotationNo: `${TAG}-${suffix}`,
       quotationDate: new Date(),
       item: 'Fabric',
@@ -331,10 +342,13 @@ describe('F-02 - a quotation decision moves the workflow state too', () => {
     );
   });
 
-  test('the maker still cannot approve their own quotation', { skip: skipIfNoDb() }, async () => {
+  // Maker-checker is switched off at the owner's instruction (domain/makerChecker.js).
+  // Routing the decision through the engine must still let it through.
+  test('the maker may approve their own quotation - maker-checker is off', { skip: skipIfNoDb() }, async () => {
     const user = await prisma.user.findFirst({ where: { username: 'admin' }, select: { id: true, fullName: true } });
     const q = await prisma.vendorQuotation.create({
       data: {
+        headerId: await quoteHeader(`${TAG}-SELF`),
         quotationNo: `${TAG}-SELF`,
         quotationDate: new Date(),
         item: 'Fabric',
@@ -351,10 +365,12 @@ describe('F-02 - a quotation decision moves the workflow state too', () => {
     });
     made.quotations.push(q.id);
 
-    await assert.rejects(
-      () => quotations.approve(q.id, { remarks: 'self' }, { userId: user.id, fullName: user.fullName }),
-      (err) => err.status === 403,
-      'routing the decision through the engine must not lose the maker-checker rule',
-    );
+    await quotations.approve(q.id, { remarks: 'self' }, { userId: user.id, fullName: user.fullName });
+    const row = await prisma.vendorQuotation.findUnique({
+      where: { id: q.id },
+      select: { authorisationStatus: true, workflowState: true },
+    });
+    assert.equal(row.authorisationStatus, 'APPROVED');
+    assert.equal(row.workflowState, 'APPROVED');
   });
 });

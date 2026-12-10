@@ -17,6 +17,9 @@ import { assertValueInList } from './masterList.service.js';
 import { OPTIONS_LIMIT } from '../utils/http.js';
 import { requirementFor as resolveRequirement } from '../domain/requirement.js';
 import { computeRequirement } from '../domain/requirement.js';
+import { perBag } from '../domain/panels.js';
+import { isStationery } from '../domain/itemCategory.js';
+import { itemsFromBom } from './inventory.service.js';
 
 export const SORTABLE = ['styleNo', 'styleDescription', 'category', 'status', 'createdAt'];
 const SEARCH = ['styleNo', 'styleDescription', 'category', 'fabricContent', 'colorCode', 'sizeGroup'];
@@ -24,6 +27,7 @@ const SEARCH = ['styleNo', 'styleDescription', 'category', 'fabricContent', 'col
 const INCLUDE = {
   buyer: { select: { id: true, buyerCode: true, buyerName: true } },
   bomLines: { where: { deletedAt: null }, orderBy: { lineNo: 'asc' } },
+  components: { orderBy: { lineNo: 'asc' } },
 };
 
 const LIST_INCLUDE = {
@@ -52,6 +56,8 @@ function project(row) {
   return {
     ...row,
     ...(row.bomLines ? { bomLines: row.bomLines.map(projectBomLine) } : {}),
+    // What one bag is cut into, so no screen has to add the panel list up.
+    ...(row.components ? { panelsPerBag: perBag(row.components) } : {}),
     bomLineCount: row._count?.bomLines,
     _count: undefined,
   };
@@ -70,6 +76,12 @@ async function validateHeader(data) {
   if (data.sizeGroup !== undefined) {
     await assertValueInList('SizeGroup', data.sizeGroup, { field: 'sizeGroup' });
   }
+  if (data.closure !== undefined) {
+    await assertValueInList('Closure', data.closure, { field: 'closure' });
+  }
+  if (data.lining !== undefined) {
+    await assertValueInList('Lining', data.lining, { field: 'lining' });
+  }
   if (data.avgUtilizationUom !== undefined) {
     await assertValueInList('UOM', data.avgUtilizationUom, { field: 'avgUtilizationUom' });
   }
@@ -79,12 +91,24 @@ async function validateHeader(data) {
   }
 }
 
-async function validateBomLine(line, index) {
+/**
+ * @param {Set<string>|null} keepCategories  Item categories this style's BOM
+ *   ALREADY holds. A withdrawn category stays editable on the row that carries
+ *   it; it cannot be chosen for a new one. Null on create - a new style uses
+ *   the list as it stands today.
+ */
+async function validateBomLine(line, index, keepCategories = null) {
   const at = `bom[${index}]`;
   await assertValueInList('ItemCategory', line.itemCategory, {
     field: `${at}.itemCategory`,
     required: true,
+    allow: keepCategories,
   });
+  if (isStationery(line.itemCategory)) {
+    throw ApiError.badRequest('Stationery is office stock, not part of a bag - it cannot go on a style BOM.', {
+      field: `${at}.itemCategory`,
+    });
+  }
   await assertValueInList('UOM', line.uom, { field: `${at}.uom`, required: true });
   if (line.subCategory) await assertValueInList('FabricSubCat', line.subCategory, { field: `${at}.subCategory` });
   if (line.accessoriesItem) await assertValueInList('AccessoriesItem', line.accessoriesItem, { field: `${at}.accessoriesItem` });
@@ -172,6 +196,10 @@ export async function create(input, actorId) {
       avgUtilizationUom: input.avgUtilizationUom ?? 'Mtrs',
       sizeGroup: input.sizeGroup ?? null,
       qtyPerCarton: input.qtyPerCarton ?? null,
+      bagsPerPacket: input.bagsPerPacket ?? 10,
+      packetsPerCarton: input.packetsPerCarton ?? 10,
+      hourlyTarget: input.hourlyTarget ?? null,
+      ...specFields(input),
       imageRef: input.imageRef ?? null,
       status: input.status ?? 'ACTIVE',
       remarks: input.remarks ?? null,
@@ -180,9 +208,14 @@ export async function create(input, actorId) {
       bomLines: {
         create: bom.map((line, i) => ({ ...line, lineNo: i + 1, createdById: actorId, updatedById: actorId })),
       },
+      components: {
+        create: componentRows(input.components ?? [], bom.length, actorId),
+      },
     },
     include: INCLUDE,
   });
+  // The materials this BOM names become Item Master items - see itemsFromBom.
+  await itemsFromBom(row.bomLines, actorId);
   return project(row);
 }
 
@@ -200,7 +233,7 @@ export async function update(id, input, actorId) {
     if (clash) throw ApiError.conflict('This style number already exists', { field: 'styleNo' });
   }
 
-  const { bom, ...header } = input;
+  const { bom, components, ...header } = input;
 
   // If the header average changed but the BOM was not resubmitted, push the
   // new average onto the existing Fabric line so the two stay consistent.
@@ -216,7 +249,23 @@ export async function update(id, input, actorId) {
 
   if (bom !== undefined) {
     const synced = syncFabricLine(bom, header.avgFabricUtilizationPerPc ?? style.avgFabricUtilizationPerPc);
-    for (const [i, line] of synced.entries()) await validateBomLine(line, i);
+
+    /*
+     * The categories this BOM already carries, so a line saved under a value
+     * that has since been withdrawn from L_ItemCategory survives an edit to
+     * some other row. The BOM is replaced wholesale, so every line is
+     * revalidated on every save - which is what made a withdrawn value fatal
+     * rather than merely historical.
+     */
+    const existing = await prisma.styleBomLine.findMany({
+      where: { styleId: id, deletedAt: null },
+      select: { itemCategory: true },
+    });
+    const keepCategories = new Set(existing.map((l) => l.itemCategory).filter(Boolean));
+
+    for (const [i, line] of synced.entries()) {
+      await validateBomLine(line, i, keepCategories);
+    }
 
     await prisma.$transaction([
       // Replace the BOM wholesale: hard-delete lines rather than soft-delete,
@@ -235,12 +284,76 @@ export async function update(id, input, actorId) {
     ]);
   }
 
+  if (components !== undefined) {
+    const bomCount = bom !== undefined
+      ? bom.length
+      : await prisma.styleBomLine.count({ where: { styleId: id, deletedAt: null } });
+    const rows = componentRows(components, bomCount, actorId);
+    // Replaced wholesale, like the BOM: a panel is a part of the style, not a
+    // document, and the receipts that multiplied by it froze their own copy.
+    await prisma.$transaction([
+      prisma.styleComponent.deleteMany({ where: { styleId: id } }),
+      prisma.styleComponent.createMany({ data: rows.map((r) => ({ ...r, styleId: id })) }),
+    ]);
+  }
+
   const row = await prisma.style.update({
     where: { id },
     data: { ...header, updatedById: actorId },
     include: INCLUDE,
   });
+  if (bom !== undefined) await itemsFromBom(row.bomLines, actorId);
   return project(row);
+}
+
+/**
+ * The tech-pack columns, as the create path writes them. Update spreads the
+ * header straight through, so only create needs the defaults spelled out.
+ */
+function specFields(input) {
+  return {
+    bagLength: input.bagLength ?? null,
+    bagWidth: input.bagWidth ?? null,
+    bagHeight: input.bagHeight ?? null,
+    gussetWidth: input.gussetWidth ?? null,
+    handleDrop: input.handleDrop ?? null,
+    strapLength: input.strapLength ?? null,
+    dimensionUom: input.dimensionUom ?? 'cm',
+    closure: input.closure ?? null,
+    lining: input.lining ?? null,
+    printPlacement: input.printPlacement ?? null,
+    artworkVersion: input.artworkVersion ?? null,
+  };
+}
+
+/**
+ * The panel list as rows, numbered in the order given.
+ *
+ * A panel naming a BOM line that does not exist is refused here rather than
+ * stored: "cut from line 4" on a three-line BOM is a panel nobody can cut.
+ */
+function componentRows(components, bomLineCount, actorId) {
+  return components.map((c, i) => {
+    if (c.bomLineNo != null && (c.bomLineNo < 1 || c.bomLineNo > bomLineCount)) {
+      throw ApiError.badRequest(
+        `Panel ${i + 1} (${c.name}) is cut from BOM line ${c.bomLineNo}, but the BOM has ` +
+          `${bomLineCount} line(s).`,
+        { field: `components[${i}].bomLineNo` },
+      );
+    }
+    return {
+      lineNo: i + 1,
+      componentType: c.componentType,
+      name: c.name,
+      piecesPerBag: c.piecesPerBag,
+      cutLength: c.cutLength ?? null,
+      cutWidth: c.cutWidth ?? null,
+      bomLineNo: c.bomLineNo ?? null,
+      remarks: c.remarks ?? null,
+      createdById: actorId,
+      updatedById: actorId,
+    };
+  });
 }
 
 /** Style dropdown for Order / Fabric Issue / Cutting Issue screens. */

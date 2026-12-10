@@ -25,6 +25,7 @@ import {
   SortableTh,
   Spinner,
   TextInput,
+  ClearFilters,
 } from '../../components/ui.jsx';
 import TableWrap from '../../components/TableWrap.jsx';
 
@@ -173,12 +174,13 @@ export default function ListMaster() {
               <TextInput
                 id="ml-search"
                 type="search"
-                placeholder="Search code, name, description..."
+                placeholder="Search code, name, description…"
                 value={lists.search}
                 onChange={(e) => lists.setSearch(e.target.value)}
               />
             </Field>
           </div>
+          <ClearFilters list={lists} />
         </div>
 
         <TableWrap>
@@ -197,7 +199,7 @@ export default function ListMaster() {
               {lists.loading && (
                 <tr>
                   <td colSpan={6} className="loading-row">
-                    <Spinner label="Loading lists..." />
+                    <Spinner label="Loading lists…" />
                   </td>
                 </tr>
               )}
@@ -241,7 +243,7 @@ export default function ListMaster() {
       {selected && (
         <Modal title={`${selected.code} - ${selected.name}`} onClose={() => setSelected(null)}>
           <div className="modal-body">
-            {detailLoading && <Spinner label="Loading values..." />}
+            {detailLoading && <Spinner label="Loading values…" />}
 
             {detail && (
               <>
@@ -257,7 +259,11 @@ export default function ListMaster() {
                         disabled={busy}
                       />
                     </div>
-                    <button type="submit" className="btn btn-primary" disabled={busy || !newValue.trim()}>
+                    <button
+                      type="submit"
+                      className="btn btn-primary"
+                      disabled={busy || !newValue.trim()}
+                    >
                       Add
                     </button>
                   </form>
@@ -276,7 +282,7 @@ export default function ListMaster() {
                     <tbody>
                       {(detail.values ?? []).length === 0 && (
                         <tr>
-                          <td colSpan={4}>
+                          <td colSpan={5}>
                             <EmptyState title="This list has no values yet" />
                           </td>
                         </tr>

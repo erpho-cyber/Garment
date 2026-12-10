@@ -75,6 +75,8 @@
 import { Prisma } from '@prisma/client';
 import prisma from '../config/prisma.js';
 import { ApiError } from '../utils/ApiError.js';
+import { duplicateMaterial, lineNumber } from '../domain/documentLines.js';
+import { tryCategoryOf } from '../domain/itemCategory.js';
 import { searchFilter } from '../utils/http.js';
 import { assertValueInList } from './masterList.service.js';
 import { nextNumber, peekNumber } from './documentNumber.service.js';
@@ -85,16 +87,26 @@ import {
   DEFAULT_LOCATION,
   assertRollNoAvailable,
   createRoll,
+  describeFabricName,
   describeItem,
   postMovement,
   recomputeBalance,
-  resolveOrCreateItem,
+  masterItemFor,
+  shadeFromList,
 } from './inventory.service.js';
+
+/**
+ * A receipt no longer asks what the goods are for - that is decided when they
+ * are issued from the store. The column is still filled, from the PO.
+ */
+const purposeOf = (po) =>
+  po.accessoriesItem || tryCategoryOf(po.item) === 'ACCESSORIES' ? 'ACCESSORIES' : 'RAW_MATERIAL';
 
 export const SORTABLE = [
   'grnNo',
   'grnDate',
   'billNo',
+  'invoiceNo',
   'item',
   'orderQty',
   'receivingQty',
@@ -105,7 +117,7 @@ export const SORTABLE = [
   'createdAt',
 ];
 
-const SEARCH = ['grnNo', 'billNo', 'rollNo', 'item', 'hsnCode', 'remarks'];
+const SEARCH = ['grnNo', 'billNo', 'invoiceNo', 'rollNo', 'item', 'hsnCode', 'remarks'];
 
 const D = (v) => new Prisma.Decimal(v ?? 0);
 const ZERO = D(0);
@@ -135,6 +147,7 @@ export const RECEIPT_TOLERANCE = {
 };
 
 const INCLUDE = {
+  header: { select: { id: true, grnNo: true, billNo: true, invoiceNo: true, _count: { select: { lines: { where: { deletedAt: null } } } } } },
   purchaseOrder: {
     select: {
       id: true,
@@ -143,7 +156,6 @@ const INCLUDE = {
       item: true,
       subCategory: true,
       accessoriesItem: true,
-      accessoryType: true,
       uom: true,
       orderQty: true,
       receivedQty: true,
@@ -202,6 +214,8 @@ const INCLUDE = {
       gsm: true,
       width: true,
       uom: true,
+      shade: true,
+      dyeLot: true,
     },
   },
 };
@@ -404,7 +418,31 @@ async function resolvePurchaseOrder(purchaseOrderId) {
     },
   });
   if (!po) throw ApiError.badRequest('Purchase order does not exist', { field: 'purchaseOrderId' });
+  assertReceivable(po);
+  return po;
+}
 
+/** A PO line's item, as the Item Master identifies it. */
+const poItemSource = (po) => ({
+  item: po.item,
+  subCategory: po.subCategory,
+  accessoriesItem: po.accessoriesItem,
+  colorCode: po.colorCode,
+  gsm: po.gsm,
+  count: po.count,
+  content: po.content,
+  uom: po.uom,
+});
+
+/**
+ * Whether a purchase order may take goods. Asked when the receipt is prepared
+ * and again inside the transaction, on the locked row: a PO cancelled or
+ * reopened in between must not still take the delivery.
+ */
+function assertReceivable(po) {
+  if (po.deletedAt) {
+    throw ApiError.badRequest('Purchase order does not exist', { field: 'purchaseOrderId' });
+  }
   if (po.approvalStatus !== 'APPROVED') {
     throw ApiError.conflict(
       `PO ${po.poId} is ${po.approvalStatus.toLowerCase()}. Goods cannot be received against a ` +
@@ -417,13 +455,15 @@ async function resolvePurchaseOrder(purchaseOrderId) {
       field: 'purchaseOrderId',
     });
   }
-  return po;
 }
 
 /** The gate pass the goods physically entered on, when one is named. */
 async function resolveGatePass(gatePassId, po) {
   if (!gatePassId) return null;
-  const gp = await prisma.gatePass.findFirst({ where: { id: gatePassId, deletedAt: null } });
+  const gp = await prisma.gatePass.findFirst({
+    where: { id: gatePassId, deletedAt: null },
+    include: { extraLines: { select: { purchaseOrderId: true, linkedDocNo: true } } },
+  });
   if (!gp) throw ApiError.badRequest('Gate pass does not exist', { field: 'gatePassId' });
 
   if (gp.type !== 'INWARD') {
@@ -432,9 +472,11 @@ async function resolveGatePass(gatePassId, po) {
       { field: 'gatePassId' },
     );
   }
-  if (gp.purchaseOrderId && gp.purchaseOrderId !== po.id) {
+  // A pass can carry several lines of one delivery; the PO may be any of them.
+  const onPass = [gp, ...gp.extraLines];
+  if (gp.purchaseOrderId && !onPass.some((l) => l.purchaseOrderId === po.id)) {
     throw ApiError.badRequest(
-      `Gate pass ${gp.gatePassNo} was raised against ${gp.linkedDocNo}, not ${po.poId}.`,
+      `Gate pass ${gp.gatePassNo} was raised against ${onPass.map((l) => l.linkedDocNo).join(', ')}, not ${po.poId}.`,
       { field: 'gatePassId' },
     );
   }
@@ -506,10 +548,12 @@ export async function list(query) {
     page, pageSize, skip, take, orderBy, search, includeDeleted,
     purchaseOrderId, vendorId, gatePassId, itemId, purpose, status,
     dateFrom, dateTo, breachesOnly,
+    headerId,
   } = query;
 
   const where = {
     ...(includeDeleted ? {} : { deletedAt: null }),
+    ...(headerId ? { headerId } : {}),
     ...(purchaseOrderId ? { purchaseOrderId } : {}),
     ...(vendorId ? { vendorId } : {}),
     ...(gatePassId ? { gatePassId } : {}),
@@ -536,6 +580,160 @@ export async function list(query) {
 
   return {
     rows: rows.map(project),
+    total,
+    page,
+    pageSize,
+    totals: {
+      receivingQty: D(totals._sum.receivingQty ?? 0).toFixed(4),
+      amount: D(totals._sum.amount ?? 0).toFixed(2),
+    },
+  };
+}
+
+/** What the receipt register can sort by - columns of the PURCHASE ORDER. */
+export const PO_SORTABLE = ['poNo', 'poDate', 'createdAt'];
+
+/**
+ * The register as the store actually reads it: ONE ROW PER PURCHASE ORDER.
+ *
+ * `list()` answers per GRN LINE, which is right for a stock enquiry tracing one
+ * item. But a purchase order is delivered in instalments - SSO-001 arrives on
+ * bill 354 and again on bill 355 - and each instalment is necessarily its OWN
+ * receipt document, because `billNo` lives on the GRN header and one bill may
+ * be receipted against one PO exactly once (`prepareLine`'s billClash check).
+ * So the register read one order as two, three, four unrelated receipts, and
+ * the question it is actually opened to answer - "how much of SSO-001 has
+ * turned up?" - could not be answered from it at all.
+ *
+ * This pages PURCHASE ORDER HEADERS that something has been received against,
+ * and hangs every receipt underneath its order. The cumulative figure is the
+ * headline; the individual GRNs are still there, one row each, when the row is
+ * opened.
+ *
+ * Every receipt-level filter still applies, as "the order has at least one
+ * receipt that matches", and `receivedQty` then sums THOSE RECEIPTS rather than
+ * the order's stored `receivedQty` - so a filtered register stays internally
+ * consistent with its own footer instead of quietly reporting a total the rows
+ * on screen do not add up to.
+ */
+export async function listByPurchaseOrder(query) {
+  const {
+    page, pageSize, skip, take, orderBy, search, includeDeleted,
+    purchaseOrderId, gatePassId, itemId, purpose, status, breachesOnly,
+    vendorId, dateFrom, dateTo,
+  } = query;
+
+  /** Which RECEIPTS count - every filter that used to narrow the GRN list. */
+  const receiptWhere = {
+    deletedAt: null,
+    ...(purchaseOrderId ? { purchaseOrderId } : {}),
+    ...(gatePassId ? { gatePassId } : {}),
+    ...(itemId ? { inventoryItemId: itemId } : {}),
+    ...(purpose ? { purpose } : {}),
+    ...(status ? { status } : {}),
+    ...(breachesOnly ? { toleranceBreached: true } : {}),
+    // The date is the RECEIPT's, not the order's: "what came in last week"
+    // is a question about deliveries.
+    ...(dateFrom || dateTo
+      ? {
+          grnDate: {
+            ...(dateFrom ? { gte: new Date(dateFrom) } : {}),
+            ...(dateTo ? { lte: new Date(dateTo) } : {}),
+          },
+        }
+      : {}),
+    ...searchFilter(search, SEARCH),
+  };
+
+  const where = {
+    ...(includeDeleted ? {} : { deletedAt: null }),
+    ...(vendorId ? { vendorId } : {}),
+    // Only orders something has actually been received against. An order with
+    // no receipt belongs on the PO register, not on this one.
+    lines: { some: { deletedAt: null, grns: { some: receiptWhere } } },
+  };
+
+  const [headers, total, totals] = await Promise.all([
+    prisma.purchaseOrderHeader.findMany({
+      where,
+      orderBy,
+      skip,
+      take,
+      include: {
+        vendor: { select: { id: true, vendorName: true } },
+        lines: {
+          where: { deletedAt: null },
+          orderBy: { lineNo: 'asc' },
+          select: {
+            id: true, poId: true, lineNo: true, item: true, subCategory: true,
+            accessoriesItem: true, colorCode: true,
+            uom: true, orderQty: true, receivedQty: true, status: true,
+            grns: {
+              where: receiptWhere,
+              orderBy: [{ grnDate: 'desc' }, { grnNo: 'desc' }],
+              include: LIST_INCLUDE,
+            },
+          },
+        },
+      },
+    }),
+    prisma.purchaseOrderHeader.count({ where }),
+    prisma.grn.aggregate({
+      where: { ...receiptWhere, purchaseOrder: { header: where } },
+      _sum: { receivingQty: true, amount: true },
+    }),
+  ]);
+
+  const sumOf = (rows, field, dp) =>
+    rows.reduce((a, r) => a.plus(D(r[field] ?? 0)), ZERO).toFixed(dp);
+
+  const rows = headers.map((h) => {
+    // Every receipt on this order, newest first, each carrying the PO line it
+    // came in against so the expanded row can name the item.
+    const receipts = h.lines
+      .flatMap((l) => l.grns.map((g) => ({ ...project(g), poLine: l })))
+      .sort((a, b) => new Date(b.grnDate) - new Date(a.grnDate));
+
+    /*
+     * F-04: a reversed receipt's stock has been taken back out, so it adds
+     * nothing to what has arrived. It stays in `receipts` - it happened, and
+     * the register should show that it did - but out of every sum.
+     */
+    const live = receipts.filter((r) => !r.reversed);
+    const linesWithReceipts = h.lines.filter((l) => l.grns.length > 0);
+    const uoms = [...new Set(linesWithReceipts.map((l) => l.uom))];
+    const bills = [...new Set(receipts.map((r) => r.billNo).filter(Boolean))];
+
+    return {
+      id: h.id,
+      poNo: h.poNo,
+      poDate: h.poDate,
+      containerNo: h.containerNo,
+      vendor: h.vendor,
+      /** The order's own lines, for the item column and the ordered quantity. */
+      lines: linesWithReceipts,
+      lineCount: linesWithReceipts.length,
+      receipts,
+      receiptCount: receipts.length,
+      billNos: bills,
+      /** The newest delivery - what the Date column shows. */
+      lastReceiptDate: receipts.length ? receipts[0].grnDate : null,
+      /** Quantities only add up when every line is in the same unit. */
+      uom: uoms.length === 1 ? uoms[0] : null,
+      orderQty: uoms.length === 1 ? sumOf(linesWithReceipts, 'orderQty', 4) : null,
+      receivedQty: uoms.length === 1 ? sumOf(live, 'receivingQty', 4) : null,
+      totalAmount: sumOf(live, 'amount', 2),
+      /** One receipt over tolerance is an order worth opening. */
+      toleranceBreached: live.some((r) => r.toleranceBreached),
+      posted: live.length > 0 && live.every((r) => r.posted),
+      /** Every receipt on this order has been reversed. */
+      reversed: receipts.length > 0 && live.length === 0,
+      partlyReversed: live.length > 0 && live.length < receipts.length,
+    };
+  });
+
+  return {
+    rows,
     total,
     page,
     pageSize,
@@ -654,9 +852,146 @@ export async function getById(id) {
  * @param {{userId: string, fullName: string}} actor
  */
 export async function create(input, actor) {
+  // A single receipt is a one-line document, numbered exactly as it always was.
+  const { lineIds } = await createDocumentInternal(
+    {
+      grnNo: input.grnNo,
+      grnDate: input.grnDate,
+      billNo: input.billNo,
+      invoiceNo: input.invoiceNo,
+      location: input.location,
+      lines: [input],
+    },
+    actor,
+  );
+  return getById(lineIds[0]);
+}
+
+/**
+ * MULTI-LINE: one delivery, one vendor bill, several PO lines received.
+ *
+ * Each line is exactly what a single GRN always was - its own PO line, its
+ * own cumulative tolerance judgement, its own rolls and ledger IN - and the
+ * whole receipt posts in ONE transaction: the lorry is booked in whole, or
+ * not at all.
+ */
+export async function createDocument(input, actor) {
+  const { header } = await createDocumentInternal(input, actor);
+  return getDocument(header.id);
+}
+
+const defined = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
+
+async function createDocumentInternal(input, actor) {
+  if (!input.lines?.length) {
+    throw ApiError.badRequest('A receipt needs at least one line', { field: 'lines' });
+  }
+  const dup = duplicateMaterial(input.lines, (l) => l.purchaseOrderId);
+  if (dup) {
+    throw ApiError.badRequest(
+      `Lines ${dup.first + 1} and ${dup.second + 1} receive against the same PO line. Combine them.`,
+      { field: `lines.${dup.second}.purchaseOrderId` },
+    );
+  }
+
+  // What is true of the whole delivery, handed to every line that does not
+  // say otherwise.
+  const common = defined({
+    grnDate: input.grnDate,
+    billNo: input.billNo,
+    invoiceNo: input.invoiceNo,
+    location: input.location,
+    purpose: input.purpose,
+    gstRatePct: input.gstRatePct,
+    acknowledgeToleranceBreach: input.acknowledgeToleranceBreach,
+  });
+  const lines = input.lines.map((l) => ({ ...common, ...defined(l) }));
+
+  // A gate pass named on the document belongs to every line it was raised
+  // against - one lorry, several PO lines, one receipt - or the first line,
+  // if it was never allocated to a PO.
+  if (input.gatePassId && !lines.some((l) => l.gatePassId)) {
+    const gp = await prisma.gatePass.findFirst({
+      where: { id: input.gatePassId, deletedAt: null },
+      select: { purchaseOrderId: true, extraLines: { select: { purchaseOrderId: true } } },
+    });
+    const onPass = new Set([gp?.purchaseOrderId, ...(gp?.extraLines ?? []).map((l) => l.purchaseOrderId)].filter(Boolean));
+    const matched = lines.filter((l) => onPass.has(l.purchaseOrderId));
+    for (const l of matched.length ? matched : [lines[0]]) l.gatePassId = input.gatePassId;
+  }
+
+  const prepared = [];
+  for (const [i, line] of lines.entries()) {
+    try {
+      prepared.push(await prepareLine(line));
+    } catch (err) {
+      if (lines.length > 1 && err?.message) err.message = `Line ${i + 1}: ${err.message}`;
+      throw err;
+    }
+  }
+
+  const vendorId = prepared[0].po.vendorId;
+  const other = prepared.find((p) => p.po.vendorId !== vendorId);
+  if (other) {
+    throw ApiError.badRequest(
+      `PO ${other.po.poId} is from a different vendor. One receipt is one vendor's delivery.`,
+      { field: 'lines' },
+    );
+  }
+
+  return prisma.$transaction(
+    async (tx) => {
+      // Every PO this delivery moves, locked before anything is read or
+      // written, in one statement and in id order so two multi-line receipts
+      // sharing POs cannot deadlock. See lockAndRefresh.
+      const poIds = [...new Set(prepared.map((p) => p.po.id))];
+      await tx.$executeRaw`SELECT id FROM purchase_orders WHERE id = ANY(${poIds}::uuid[]) ORDER BY id FOR UPDATE`;
+
+      const grnNo = input.grnNo?.trim() || (await nextNumber('GRN', { tx }));
+      const headerClash = await tx.grnHeader.findUnique({ where: { grnNo }, select: { id: true } });
+      if (headerClash) throw ApiError.conflict('This GRN number already exists', { field: 'grnNo' });
+
+      const header = await tx.grnHeader.create({
+        data: {
+          grnNo,
+          grnDate: input.grnDate ? new Date(input.grnDate) : new Date(),
+          vendorId,
+          billNo: String(input.billNo ?? lines[0].billNo).trim(),
+          billDate: input.billDate ? new Date(input.billDate) : null,
+          invoiceNo: input.invoiceNo ?? lines[0].invoiceNo ?? null,
+          location: input.location ?? prepared[0].location,
+          remarks: input.headerRemarks ?? null,
+          createdById: actor.userId,
+          updatedById: actor.userId,
+        },
+      });
+
+      const lineIds = [];
+      for (const [i, prep] of prepared.entries()) {
+        let ctx;
+        try {
+          ctx = await lockAndRefresh(tx, prep);
+        } catch (err) {
+          if (prepared.length > 1 && err?.message) err.message = `Line ${i + 1}: ${err.message}`;
+          throw err;
+        }
+        lineIds.push(await writeLine(tx, ctx, { header, lineNo: i + 1 }, actor));
+      }
+      return { header, lineIds };
+    },
+    // See the F-09 note in writeLine: a roll-tracked line is many writes.
+    { timeout: 30_000 + 15_000 * (prepared.length - 1), maxWait: 10_000 },
+  );
+}
+
+/** Every check a receipt line makes before anything is written. */
+async function prepareLine(input) {
   await validateDropdowns(input);
 
   const po = await resolvePurchaseOrder(input.purchaseOrderId);
+  // The stock item comes from the Item Master - a receipt no longer creates
+  // one. Asked here so a missing item fails before anything is written.
+  await masterItemFor(poItemSource(po), { field: 'purchaseOrderId' });
   const gatePass = await resolveGatePass(input.gatePassId, po);
 
   // A bill is receipted once. The unique index on (purchase_order_id, bill_no)
@@ -704,18 +1039,9 @@ export async function create(input, actor) {
       ? D(input.inventoryRate)
       : D(po.rate);
 
-  const assessment = assessReceipt({
-    receivingQty,
-    orderQty: po.orderQty,
-    inventoryRate,
-    item: po.item,
-    accessoriesItem: po.accessoriesItem,
-    alreadyReceived: po.receivedQty,
-    // C2: the tolerance FROZEN ON THE ORDER, not one re-resolved today. A PO
-    // placed in March and delivered in May is judged by March's rules.
-    receiptTolerancePct: po.receiptTolerancePct,
-    toleranceBasis: po.toleranceBasis,
-  });
+  // A fast refusal only. The judgement that counts is made again inside the
+  // transaction, against the locked PO - see lockAndRefresh.
+  const assessment = assessLine({ input, po, receivingQty, inventoryRate });
 
   // The vendor's bill carries GST. The rate is chosen by whoever keys the
   // receipt - from the "GST Rate" master list, never defaulted here - and the
@@ -730,19 +1056,6 @@ export async function create(input, actor) {
       })
     : null;
 
-  // A breach is recorded, not refused - the goods are in the yard either way -
-  // unless the caller has not been told about it. `acknowledgeToleranceBreach`
-  // makes the checker say, in the request, that they know.
-  if (assessment.toleranceBreached && !input.acknowledgeToleranceBreach) {
-    throw ApiError.conflict(
-      `Receiving ${receivingQty.toFixed(4)} ${po.uom} takes the total received on ${po.poId} to ` +
-        `${assessment.cumulativeReceived} against an order of ${assessment.orderQty} - ` +
-        `${assessment.cumulativeVariationPctDisplay}% over. ${assessment.toleranceRule} ` +
-        'Confirm the over-receipt to record it anyway.',
-      { field: 'receivingQty', assessment, requiresAcknowledgement: true },
-    );
-  }
-
   const location = input.location ?? DEFAULT_LOCATION;
   const rollsIn = normaliseRolls(input, receivingQty, po);
 
@@ -752,29 +1065,99 @@ export async function create(input, actor) {
     if (roll.rollNo) await assertRollNoAvailable(prisma, roll.rollNo);
   }
 
-  // -----------------------------------------------------------------------
-  //  ONE TRANSACTION.
-  // -----------------------------------------------------------------------
-  const grnId = await prisma.$transaction(async (tx) => {
-    // 1. The item this receipt stocks. Created on first purchase.
-    const { item } = await resolveOrCreateItem(
-      tx,
-      {
-        item: po.item,
-        subCategory: po.subCategory,
-        accessoriesItem: po.accessoriesItem,
-        colorCode: po.colorCode,
-        gsm: po.gsm,
-        count: po.count,
-        content: po.content,
-        uom: po.uom,
-        hsnCode: input.hsnCode ?? po.hsnCode,
-      },
-      actor.userId,
+  return { input, po, gatePass, receivingQty, inventoryRate, assessment, gst, location, rollsIn };
+}
+
+/**
+ * The cumulative tolerance judgement for one line, against the total received
+ * as `po` holds it.
+ *
+ * A breach is recorded, not refused - the goods are in the yard either way -
+ * unless the caller has not been told about it. `acknowledgeToleranceBreach`
+ * makes the checker say, in the request, that they know.
+ */
+function assessLine({ input, po, receivingQty, inventoryRate }) {
+  const assessment = assessReceipt({
+    receivingQty,
+    orderQty: po.orderQty,
+    inventoryRate,
+    item: po.item,
+    accessoriesItem: po.accessoriesItem,
+    alreadyReceived: po.receivedQty,
+    // C2: the tolerance FROZEN ON THE ORDER, not one re-resolved today. A PO
+    // placed in March and delivered in May is judged by March's rules.
+    receiptTolerancePct: po.receiptTolerancePct,
+    toleranceBasis: po.toleranceBasis,
+  });
+
+  if (assessment.toleranceBreached && !input.acknowledgeToleranceBreach) {
+    throw ApiError.conflict(
+      `Receiving ${receivingQty.toFixed(4)} ${po.uom} takes the total received on ${po.poId} to ` +
+        `${assessment.cumulativeReceived} against an order of ${assessment.orderQty} - ` +
+        `${assessment.cumulativeVariationPctDisplay}% over. ${assessment.toleranceRule} ` +
+        'Confirm the over-receipt to record it anyway.',
+      { field: 'receivingQty', assessment, requiresAcknowledgement: true },
     );
+  }
+  return assessment;
+}
+
+/**
+ * Re-reads, on the transaction, everything a prepared line judged before the
+ * transaction began, and judges it again.
+ *
+ * prepareLine reads the PO outside any lock. Two receipts against one PO
+ * posted at the same moment both read the same `receivedQty`, both pass the
+ * tolerance on it, and the second write of `receivedQty + receivingQty`
+ * overwrites the first - stock goes up by both while the PO, and the payable
+ * quantity with it, counts only one. The caller locks the PO rows before
+ * calling this, so the figure read here is the one the write below is based
+ * on, and a second receipt waits for the first and is judged on its total.
+ */
+async function lockAndRefresh(tx, ctx) {
+  const fresh = await tx.purchaseOrder.findUnique({
+    where: { id: ctx.po.id },
+    select: { receivedQty: true, approvalStatus: true, status: true, deletedAt: true },
+  });
+  const po = { ...ctx.po, ...fresh };
+  assertReceivable(po);
+
+  // The gate pass this receipt clears may have been cleared by the receipt
+  // that held the lock before this one.
+  const gatePass = ctx.gatePass
+    ? await tx.gatePass.findUnique({ where: { id: ctx.gatePass.id }, include: { extraLines: true } })
+    : null;
+
+  return {
+    ...ctx,
+    po,
+    gatePass,
+    assessment: assessLine({
+      input: ctx.input,
+      po,
+      receivingQty: ctx.receivingQty,
+      inventoryRate: ctx.inventoryRate,
+    }),
+  };
+}
+
+/**
+ * Writes one prepared receipt line on the caller's transaction: the stock
+ * item, the GRN row, its rolls and ledger INs, the PO totals, the gate pass,
+ * and the trail entry.
+ *
+ * F-09 - a roll-tracked fabric receipt writes a roll and a ledger movement
+ * PER ROLL, sequentially, which is why the caller gives the transaction an
+ * explicit time budget rather than Prisma's five-second default.
+ */
+async function writeLine(tx, ctx, { header, lineNo }, actor) {
+  const { input, po, gatePass, receivingQty, inventoryRate, assessment, gst, location, rollsIn } = ctx;
+    // 1. The item this receipt stocks: the PO line's Item Master item.
+    const item = await masterItemFor(poItemSource(po), { db: tx, field: 'purchaseOrderId' });
 
     // 2. The GRN. Posted immediately - see the note at the top of this file.
-    const grnNo = input.grnNo?.trim() || (await nextNumber('GRN', { tx }));
+    // Multi-line: line 1 carries the receipt number bare, later lines "/n".
+    const grnNo = lineNumber(header.grnNo, lineNo);
     const clash = await tx.grn.findUnique({ where: { grnNo }, select: { id: true } });
     if (clash) throw ApiError.conflict('This GRN number already exists', { field: 'grnNo' });
 
@@ -782,11 +1165,14 @@ export async function create(input, actor) {
     const grn = await tx.grn.create({
       data: {
         grnNo,
+        headerId: header.id,
+        lineNo,
         purchaseOrderId: po.id,
         billNo: input.billNo.trim(),
+        invoiceNo: input.invoiceNo ?? null,
         rollNo: rollsIn.length === 1 ? (rollsIn[0].rollNo ?? null) : null,
         grnDate: input.grnDate ? new Date(input.grnDate) : new Date(),
-        purpose: input.purpose,
+        purpose: input.purpose ?? purposeOf(po),
         item: po.item,
         hsnCode: input.hsnCode ?? po.hsnCode ?? null,
         vendorId: po.vendorId,
@@ -851,7 +1237,7 @@ export async function create(input, actor) {
             grnId: grn.id,
             vendorId: po.vendorId,
             inventoryItemId: item.id,
-            fabricName: spec.fabricName ?? describeItem({ ...po, itemCategory: po.item }),
+            fabricName: spec.fabricName ?? describeFabricName({ ...po, itemCategory: po.item }),
             colorCode: po.colorCode,
             content: po.content,
             count: po.count,
@@ -862,6 +1248,13 @@ export async function create(input, actor) {
             qty: spec.qty,
             rate: inventoryRate,
             location,
+            // L_Shade - Color / Dye.
+            shade: await shadeFromList(spec.shade),
+            dyeLot: spec.dyeLot ?? null,
+            shadeMarkedByName: spec.shade || spec.dyeLot ? actor.fullName ?? null : null,
+            // Every received roll waits for inward inspection - a record, not
+            // a gate; see InspectionStatus in the schema.
+            inspectionStatus: 'PENDING',
             remarks: spec.remarks ?? null,
           },
           actor.userId,
@@ -941,23 +1334,32 @@ export async function create(input, actor) {
     });
 
     // The gate pass the goods came in on is closed off by the receipt, if the
-    // checker had not already cleared it at the gate.
+    // checker had not already cleared it at the gate. What the pass admitted
+    // is what the receipt booked - on the line of the pass this PO is, and
+    // the pass is cleared once every line of the delivery has been booked.
     if (gatePass && gatePass.status !== 'CLEARED') {
+      const variationOf = (qty) => (D(qty).isZero()
+        ? ZERO
+        : D(qty).minus(receivingQty).div(D(qty)).toDecimalPlaces(6, Prisma.Decimal.ROUND_HALF_UP));
+      const extra = gatePass.purchaseOrderId && gatePass.purchaseOrderId !== po.id
+        ? gatePass.extraLines.find((l) => l.purchaseOrderId === po.id)
+        : null;
+      if (extra) {
+        await tx.gatePassLine.update({
+          where: { id: extra.id },
+          data: { receivedQty: receivingQty, variationPct: variationOf(extra.qty) },
+        });
+      }
+      const lineOneBooked = extra ? gatePass.receivedQty !== null : true;
+      const allBooked = lineOneBooked
+        && gatePass.extraLines.every((l) => l.id === extra?.id || l.receivedQty !== null);
       await tx.gatePass.update({
         where: { id: gatePass.id },
         data: {
-          // What the gate pass admitted is what the receipt booked.
-          receivedQty: receivingQty,
-          variationPct: D(gatePass.qty).isZero()
-            ? ZERO
-            : D(gatePass.qty)
-                .minus(receivingQty)
-                .div(D(gatePass.qty))
-                .toDecimalPlaces(6, Prisma.Decimal.ROUND_HALF_UP),
-          status: 'CLEARED',
-          clearedAt: postedAt,
-          clearedById: actor.userId,
-          clearedByName: actor.fullName,
+          ...(extra ? {} : { receivedQty: receivingQty, variationPct: variationOf(gatePass.qty) }),
+          ...(allBooked
+            ? { status: 'CLEARED', clearedAt: postedAt, clearedById: actor.userId, clearedByName: actor.fullName }
+            : {}),
           updatedById: actor.userId,
         },
       });
@@ -987,28 +1389,42 @@ export async function create(input, actor) {
     });
 
     return grn.id;
-  },
-  /*
-   * F-09 - AN EXPLICIT BUDGET, BECAUSE THIS TRANSACTION IS NOT SINGLE-ROW.
-   *
-   * Prisma's default interactive-transaction timeout is 5 seconds, which is
-   * sized for a document that writes a handful of rows. A roll-tracked fabric
-   * receipt writes a roll and a ledger movement PER ROLL, sequentially, inside
-   * this one transaction. A fifty-roll delivery is a few hundred round trips.
-   *
-   * At the default it did not fail with "too many rolls" - it timed out, rolled
-   * the entire receipt back, and showed the storeman a generic error after a
-   * long wait, with nothing to say the cause was volume rather than the data
-   * they had keyed. Deferring the per-roll balance refresh above removed about
-   * half the queries; this makes the remaining budget explicit rather than
-   * inherited.
-   *
-   * `maxWait` is the time spent waiting for a pool connection before starting,
-   * and is separate from the work itself.
-   */
-  { timeout: 30_000, maxWait: 10_000 });
+}
 
-  return getById(grnId);
+// ---------------------------------------------------------------------------
+//  THE DOCUMENT - one delivery, one bill
+// ---------------------------------------------------------------------------
+
+export async function getDocument(headerId) {
+  const header = await prisma.grnHeader.findFirst({
+    where: { id: headerId, deletedAt: null },
+    include: {
+      vendor: { select: { id: true, vendorCode: true, vendorName: true, gstNo: true } },
+      lines: {
+        where: { deletedAt: null },
+        orderBy: { lineNo: 'asc' },
+        include: {
+          purchaseOrder: { select: { id: true, poId: true, headerId: true, subCategory: true, accessoriesItem: true, colorCode: true } },
+          _count: { select: { rolls: true } },
+        },
+      },
+    },
+  });
+  if (!header) throw ApiError.notFound('GRN');
+  const lines = header.lines.map(project);
+  const live = lines.filter((l) => !l.reversed);
+  const sum = (f) => live.reduce((a, l) => a.plus(D(l[f] ?? 0)), ZERO).toFixed(2);
+  return {
+    ...header,
+    lines,
+    lineCount: lines.length,
+    totalAmount: sum('amount'),
+    totalCgst: sum('cgstAmount'),
+    totalSgst: sum('sgstAmount'),
+    totalIgst: sum('igstAmount'),
+    invoiceTotal: live.every((l) => l.invoiceTotal != null) ? sum('invoiceTotal') : null,
+    rollCount: header.lines.reduce((a, l) => a + (l._count?.rolls ?? 0), 0),
+  };
 }
 
 /**
@@ -1054,6 +1470,8 @@ function normaliseRolls(input, receivingQty, po) {
       width: r.width ?? null,
       construction: r.construction ?? null,
       fabricName: r.fabricName ?? null,
+      shade: r.shade ?? null,
+      dyeLot: r.dyeLot ?? null,
       remarks: r.remarks ?? null,
     }));
   }
@@ -1102,10 +1520,23 @@ export async function update(id, input, actorId) {
     }
   }
 
+  // The invoice belongs to the whole delivery: every line of the receipt and
+  // its header carry the same number, so a search by it finds all of them.
+  if (input.invoiceNo !== undefined && grn.headerId) {
+    await prisma.$transaction([
+      prisma.grnHeader.update({ where: { id: grn.headerId }, data: { invoiceNo: input.invoiceNo || null } }),
+      prisma.grn.updateMany({
+        where: { headerId: grn.headerId, deletedAt: null },
+        data: { invoiceNo: input.invoiceNo || null },
+      }),
+    ]);
+  }
+
   const updated = await prisma.grn.update({
     where: { id },
     data: {
       ...(input.billNo !== undefined ? { billNo: input.billNo.trim() } : {}),
+      ...(input.invoiceNo !== undefined ? { invoiceNo: input.invoiceNo || null } : {}),
       ...(input.grnDate !== undefined ? { grnDate: new Date(input.grnDate) } : {}),
       ...(input.purpose !== undefined ? { purpose: input.purpose } : {}),
       ...(input.hsnCode !== undefined ? { hsnCode: input.hsnCode } : {}),
@@ -1279,7 +1710,7 @@ export async function preview({ purchaseOrderId, receivingQty, inventoryRate }) 
     ...assessment,
     amount: assessment.amount.toFixed(2),
     variationPct: assessment.variationPct.toFixed(6),
-    /** The stock item this will land on, if it already exists. */
+    /** The Item Master item this will land on - null if the PO names one the master lacks. */
     item: await previewItem(po),
     isRollTracked: po.item === 'Fabric',
     nextGrnNo: await peekNumber('GRN'),
@@ -1313,13 +1744,13 @@ async function previewItem(po) {
       balances: existing.balances,
     };
   }
+  // Not in the Item Master: the receipt will be refused until it is added.
   return {
     exists: false,
-    itemCode: await peekNumber('INVENTORY_ITEM'),
+    itemCode: null,
     description: describeItem({ ...po, itemCategory: po.item }),
     isRollTracked: po.item === 'Fabric',
     balances: [],
-    note: 'This is the first receipt of this item - a stock item will be created for it.',
   };
 }
 
@@ -1336,11 +1767,21 @@ export async function printView(id) {
     grnNo: grn.grnNo,
     grnDate: grn.grnDate,
     billNo: grn.billNo,
+    invoiceNo: grn.invoiceNo,
     purpose: grn.purpose,
     status: grn.status,
     posted: Boolean(grn.postedAt),
     postedAt: grn.postedAt,
     postedByName: grn.postedByName,
+    // A reversed receipt brought nothing into stock; the paper has to say so.
+    reversedAt: grn.reversedAt,
+    reversedByName: grn.reversedByName,
+    printable: Boolean(grn.postedAt) && !grn.reversedAt,
+    printWarning: grn.reversedAt
+      ? 'This receipt has been reversed. Nothing on it is in stock.'
+      : grn.postedAt
+        ? null
+        : 'This receipt has not been posted. Nothing on it is in stock yet.',
     vendor: {
       name: grn.vendor.vendorName,
       code: grn.vendor.vendorCode,
@@ -1369,6 +1810,8 @@ export async function printView(id) {
       gsm: r.gsm,
       width: r.width,
       location: r.location,
+      shade: r.shade ?? null,
+      dyeLot: r.dyeLot ?? null,
     })),
     location: grn.location,
     references: {
@@ -1430,8 +1873,8 @@ export async function invoiceView(id) {
 
   return {
     documentTitle: 'PURCHASE INVOICE',
-    /** The vendor's bill is the invoice. */
-    invoiceNo: grn.billNo,
+    /** The vendor's invoice number; the bill number where none was entered. */
+    invoiceNo: grn.invoiceNo || grn.billNo,
     invoiceDate: grn.grnDate,
     grnNo: grn.grnNo,
     status: grn.status,

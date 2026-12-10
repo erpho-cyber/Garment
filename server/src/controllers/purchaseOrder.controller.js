@@ -36,6 +36,37 @@ export const list = asyncHandler(async (req, res) => {
   );
 });
 
+/** One row per PO document rather than per line. Same filters as `list`. */
+export const listDocuments = asyncHandler(async (req, res) => {
+  const q = parseListQuery(req, {
+    sortable: service.DOCUMENT_SORTABLE,
+    defaultSort: 'poDate',
+    defaultDir: 'desc',
+  });
+  const {
+    approvalStatus, status, vendorId, orderId, quotationId, item, orderMode, uom,
+    dateFrom, dateTo, pendingReceipt,
+  } = req.query;
+
+  return okList(
+    res,
+    await service.listDocuments({
+      ...q,
+      approvalStatus,
+      status,
+      vendorId,
+      orderId,
+      quotationId,
+      item,
+      orderMode,
+      uom,
+      dateFrom,
+      dateTo,
+      pendingReceipt,
+    }),
+  );
+});
+
 export const get = asyncHandler(async (req, res) =>
   // F-10: the screen is told whether THIS user may approve THIS document, so
   // it never offers a button the server will refuse.
@@ -94,7 +125,42 @@ export const setStatus = asyncHandler(async (req, res) =>
  */
 export const preview = asyncHandler(async (req, res) => ok(res, await service.preview(req.body)));
 
+/** Adds a stationery article to L_StationeryItem from the PO screen. */
+export const addStationeryItem = asyncHandler(async (req, res) =>
+  ok(res, await service.addStationeryItem(req.body, actor(req)), 201),
+);
+
 /** The printable purchase order, assembled on the server. */
 export const printView = asyncHandler(async (req, res) =>
   ok(res, await service.printView(req.params.id)),
+);
+
+// --- Multi-line documents -----------------------------------------------------
+
+export const createDocument = asyncHandler(async (req, res) =>
+  ok(res, await service.createDocument(req.body, actor(req)), 201),
+);
+
+export const getDocument = asyncHandler(async (req, res) =>
+  ok(res, await service.getDocument(req.params.id)),
+);
+
+export const closeShort = asyncHandler(async (req, res) =>
+  ok(res, await service.closeShort(req.params.id, req.body, actor(req))),
+);
+
+export const setDocumentAddress = asyncHandler(async (req, res) =>
+  ok(res, await service.setDocumentAddress(req.params.id, req.body, actor(req))),
+);
+
+export const approveDocument = asyncHandler(async (req, res) =>
+  ok(res, await service.approveDocument(req.params.id, req.body, approver(req))),
+);
+
+export const rejectDocument = asyncHandler(async (req, res) =>
+  ok(res, await service.rejectDocument(req.params.id, req.body, approver(req))),
+);
+
+export const printDocument = asyncHandler(async (req, res) =>
+  ok(res, await service.printDocument(req.params.id)),
 );

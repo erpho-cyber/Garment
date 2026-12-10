@@ -7,6 +7,7 @@ import { idParam, uuid } from '../validators/common.validator.js';
 import {
   approveQuotationSchema,
   createQuotationSchema,
+  createQuotationDocumentSchema,
   previewAmountSchema,
   quotationListQuery,
   quotationOptionsQuery,
@@ -44,6 +45,30 @@ router.get(
 );
 
 router.get('/', can('VENDOR_QUOTATION.VIEW'), validate({ query: quotationListQuery }), c.list);
+
+// ---------------------------------------------------------------------------
+//  MULTI-LINE: the vendor's quote as one document. Before '/:id' so that
+//  "documents" is never read as an id.
+// ---------------------------------------------------------------------------
+router.post(
+  '/documents',
+  can('VENDOR_QUOTATION.CREATE'),
+  validate({ body: createQuotationDocumentSchema }),
+  c.createDocument,
+);
+router.get('/documents/:id', can('VENDOR_QUOTATION.VIEW'), validate({ params: idParam }), c.getDocument);
+router.post(
+  '/documents/:id/approve',
+  can('VENDOR_QUOTATION.APPROVE'),
+  validate({ params: idParam, body: approveQuotationSchema }),
+  c.approveDocument,
+);
+router.post(
+  '/documents/:id/reject',
+  can('VENDOR_QUOTATION.APPROVE'),
+  validate({ params: idParam, body: rejectQuotationSchema }),
+  c.rejectDocument,
+);
 router.post(
   '/',
   can('VENDOR_QUOTATION.CREATE'),

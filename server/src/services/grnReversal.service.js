@@ -71,6 +71,7 @@ import { searchFilter } from '../utils/http.js';
 import { nextNumber, peekNumber } from './documentNumber.service.js';
 import * as engine from './approvalEngine.js';
 import { availableQty, postMovement, recomputeBalance } from './inventory.service.js';
+import { istDate } from '../utils/dates.js';
 
 export const SORTABLE = ['reversalNo', 'reversalDate', 'reversedQty', 'workflowState', 'createdAt'];
 
@@ -184,7 +185,7 @@ async function blockersFor(db, grn, { ignoreReversalId } = {}) {
 
   if (grn.reversedAt) {
     blockers.push(
-      `${grn.grnNo} was already reversed on ${grn.reversedAt.toISOString().slice(0, 10)}` +
+      `${grn.grnNo} was already reversed on ${istDate(grn.reversedAt)}` +
         (grn.reversedByName ? ` by ${grn.reversedByName}` : '') +
         '. A receipt is reversed once.',
     );
@@ -738,6 +739,22 @@ async function postReversal(tx, { reversal, actor, at }) {
 
   const itemId = grn.inventoryItemId;
   const location = grn.location;
+
+  /*
+   * FIFO - A REVERSAL TAKES BACK ITS OWN RECEIPT'S COST.
+   *
+   * An ordinary issue consumes the oldest layers first. A reversal is not an
+   * issue: it undoes one receipt, so it consumes the layers that receipt
+   * opened, at the receipt's own rate, before anything else. Only if some of
+   * that stock has already been issued (and the layers drawn down) does it
+   * fall back to FIFO order for the balance.
+   */
+  const ownLayers = await tx.stockLedger.findMany({
+    where: { documentType: 'GRN', documentId: grn.id, direction: 'IN' },
+    select: { id: true },
+  });
+  const preferSourceLedgerIds = ownLayers.map((l) => l.id);
+
   const snapshot = {
     itemCategory: grn.inventoryItem?.itemCategory ?? grn.item,
     colorCode: null,
@@ -764,7 +781,8 @@ async function postReversal(tx, { reversal, actor, at }) {
         rate: grn.inventoryRate,
         entryDate: at,
         location,
-        documentType: 'GRN_REVERSAL',
+        preferSourceLedgerIds,
+      documentType: 'GRN_REVERSAL',
         documentId: reversal.id,
         documentNo: reversal.reversalNo,
         orderId: grn.purchaseOrder?.orderId ?? null,
@@ -816,6 +834,7 @@ async function postReversal(tx, { reversal, actor, at }) {
       direction: 'OUT',
       qty: D(grn.receivingQty),
       rate: grn.inventoryRate,
+      preferSourceLedgerIds,
       entryDate: at,
       location,
       documentType: 'GRN_REVERSAL',

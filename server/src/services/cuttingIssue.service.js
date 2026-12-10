@@ -57,8 +57,11 @@ import { assertValueInList } from './masterList.service.js';
 import { nextNumber, peekNumber } from './documentNumber.service.js';
 import * as excess from './excess.service.js';
 import * as engine from './approvalEngine.js';
-// C6 - the cutting issue moves stock now. One ledger, one way in.
-import { DEFAULT_LOCATION, postMovement } from './inventory.service.js';
+import { piecesPosition } from './cutPiecesReceipt.service.js';
+// C6 - the fabric ledger legs, shared with the Cut Pieces Receipt.
+import { postCuttingFabric, reconcileFabric } from './cuttingFabric.service.js';
+import { panelCounts } from '../domain/panels.js';
+import { istDate } from '../utils/dates.js';
 
 export const SORTABLE = [
   'challanNo',
@@ -93,44 +96,121 @@ export const CHECKS = [
   ['EXCESS_AUTHORISED', 'Excess authorised'],
   /** C6 - issued = consumed + remainder + wastage, or the posting is refused. */
   ['REMAINDER_RECONCILES', 'Remainder reconciles'],
+  /** Only pieces from lots that passed their sample check go to stitching. */
+  ['PIECES_CHECKED', 'Cut pieces received'],
 ];
 
 /**
- * C6 - THE FABRIC EQUATION. Pure, so it can be proved without a database.
- *
- *     issuedQty = consumedQty + remainderQty + wastageQty + fabricDamageQty
- *
- * WASTAGE IS STATED, NOT DERIVED. Computing it as "whatever is left over"
- * would make this identity hold by construction and therefore test nothing:
- * the arithmetic would absorb a mis-count in silence, which is the exact
- * failure the check exists to catch. The supervisor writes down what was
- * thrown away, and the four numbers either agree or the challan does not post.
- *
- * @returns {{balances: boolean, issued: string, accounted: string, differenceQty: string}}
+ * C6 - THE FABRIC EQUATION now lives in cuttingFabric.service.js, shared with
+ * the Cut Pieces Receipt, which is where the fabric is accounted for now.
+ * Re-exported so existing callers and tests keep their import.
  */
-export function reconcileFabric({ issuedQty, consumedQty, remainderQty, wastageQty, fabricDamageQty }) {
-  const issued = D(issuedQty ?? 0);
-  const consumed = D(consumedQty ?? 0);
-  const remainder = D(remainderQty ?? 0);
-  const wastage = D(wastageQty ?? 0);
-  const fabricDamage = D(fabricDamageQty ?? 0);
-  const accounted = consumed.plus(remainder).plus(wastage).plus(fabricDamage);
-  const difference = issued.minus(accounted);
+export { reconcileFabric };
 
+/**
+ * PLANNED VS ACTUAL CONSUMPTION. Pure, so it can be proved without a database.
+ *
+ *     planned    = (good pieces + damaged pieces) x the style's fabric per piece
+ *     actual     = consumed + wastage + fabric damage
+ *     efficiency = planned / actual
+ *
+ * Damaged pieces are in the planned figure because cloth was cut for them all
+ * the same; leaving them out would blame the marker for a tailor's mistake.
+ * The remainder and the remnants are in NEITHER figure: they went back into
+ * stock and were not used.
+ *
+ * Efficiency is a fraction. 1.0 is exactly to standard, 0.95 means the floor
+ * used about five per cent more cloth than the style allows, and above 1 it
+ * beat the standard - which is worth knowing too, because a standard that is
+ * beaten every time is a standard that is too generous.
+ *
+ * @returns {{stdPerPc: string|null, planned: string|null, actual: string, efficiency: string|null}}
+ *   Nulls where there is no standard to measure against (a style whose
+ *   average is still 0) or nothing was used - never a made-up 100%.
+ */
+export function cuttingEfficiency({
+  goodPcs, damagedPcs, stdPerPc, consumedQty, wastageQty, fabricDamageQty,
+}) {
+  const std = D(stdPerPc ?? 0);
+  const pieces = D(goodPcs ?? 0).plus(D(damagedPcs ?? 0));
+  const actual = D(consumedQty ?? 0).plus(D(wastageQty ?? 0)).plus(D(fabricDamageQty ?? 0));
+  const planned = std.greaterThan(0) && pieces.greaterThan(0) ? pieces.mul(std) : null;
   return {
-    issued: issued.toFixed(4),
-    consumed: consumed.toFixed(4),
-    remainder: remainder.toFixed(4),
-    wastage: wastage.toFixed(4),
-    fabricDamage: fabricDamage.toFixed(4),
-    accounted: accounted.toFixed(4),
-    differenceQty: difference.toFixed(4),
-    balances: difference.isZero(),
-    /** Which way it is out, so the message can say "short" or "over". */
-    unaccountedQty: difference.greaterThan(0) ? difference.toFixed(4) : '0.0000',
-    overAccountedQty: difference.isNegative() ? difference.negated().toFixed(4) : '0.0000',
+    stdPerPc: std.greaterThan(0) ? std.toFixed(4) : null,
+    planned: planned ? planned.toFixed(4) : null,
+    actual: actual.toFixed(4),
+    efficiency:
+      planned && actual.greaterThan(0) ? planned.div(actual).toDecimalPlaces(6).toFixed(6) : null,
   };
 }
+
+/**
+ * Thread, labels and other trims sent with the cut pieces, cleaned to
+ * [{ item, description, qty, uom }]. Anything that is not such a line is
+ * dropped, so a stray value in the column can never break the challan.
+ */
+function accessoryLines(value) {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((a) => a && a.item && a.uom && a.qty !== undefined && a.qty !== null)
+    .map((a) => ({
+      item: String(a.item),
+      description: a.description ? String(a.description) : null,
+      qty: D(a.qty).toDecimalPlaces(4).toFixed(),
+      uom: String(a.uom),
+    }));
+}
+
+/**
+ * Handles and panels for a number of bags.
+ *
+ * The handle count is always the typed one - handles are cut and counted by
+ * hand. The panels are derived from the style's panel list where it has one.
+ */
+async function derivePanels(client, styleId, bags, typedHandles) {
+  const components = styleId
+    ? await client.styleComponent.findMany({ where: { styleId }, orderBy: { lineNo: 'asc' } })
+    : [];
+  const counts = panelCounts(components, bags);
+  if (!counts) {
+    return {
+      handleIssued: D(typedHandles ?? 0),
+      panelsPerBag: null,
+      handlesPerBag: null,
+      panelsIssued: null,
+      panelBreakdown: Prisma.DbNull,
+    };
+  }
+  return {
+    handleIssued: D(typedHandles ?? 0),
+    panelsPerBag: counts.panelsPerBag,
+    handlesPerBag: counts.handlesPerBag,
+    panelsIssued: D(counts.panels),
+    panelBreakdown: counts.breakdown,
+  };
+}
+
+const FABRIC_ISSUE_SELECT = {
+  id: true,
+  issueNo: true,
+  issueDate: true,
+  purpose: true,
+  fabricQtyIssued: true,
+  uom: true,
+  postedAt: true,
+  status: true,
+  issuedByName: true,
+  /** The cutting contractor the fabric was handed to - printed on the challan. */
+  issuedToName: true,
+  roll: { select: { id: true, rollNo: true, stage: true, isHeld: true, balanceQty: true } },
+};
+
+/** Every fabric issue on a challan, first one first. */
+const fabricIssuesOf = (ci) =>
+  [ci.fabricIssue, ...(ci.extraFabricIssues ?? []).map((l) => l.fabricIssue)].filter(Boolean);
+
+/** "FI-044, FI-045" - the issue numbers, or the rolls, as one line. */
+const joinNos = (issues, pick) => issues.map(pick).filter(Boolean).join(', ') || null;
 
 const INCLUDE = {
   order: {
@@ -142,6 +222,7 @@ const INCLUDE = {
       status: true,
       excessApprovalStatus: true,
       buyerDeliveryDate: true,
+      colorCode: true,
       buyer: { select: { id: true, buyerCode: true, buyerName: true } },
       style: { select: { id: true, styleNo: true, styleDescription: true } },
     },
@@ -150,7 +231,24 @@ const INCLUDE = {
   // `styleCategory` field, so this select made getById() throw a Prisma
   // validation error for every cutting issue - which meant post() could never
   // return its own document. Found by the end-to-end test.
-  style: { select: { id: true, styleNo: true, styleDescription: true, category: true } },
+  style: {
+    select: {
+      id: true,
+      styleNo: true,
+      styleDescription: true,
+      category: true,
+      // The tech pack, so the challan the unit receives says what to make.
+      bagLength: true,
+      bagWidth: true,
+      bagHeight: true,
+      gussetWidth: true,
+      handleDrop: true,
+      dimensionUom: true,
+      closure: true,
+      printPlacement: true,
+      artworkVersion: true,
+    },
+  },
   planning: {
     select: {
       id: true,
@@ -177,18 +275,10 @@ const INCLUDE = {
       workflowState: true,
     },
   },
-  fabricIssue: {
-    select: {
-      id: true,
-      issueNo: true,
-      issueDate: true,
-      purpose: true,
-      fabricQtyIssued: true,
-      uom: true,
-      postedAt: true,
-      status: true,
-      roll: { select: { id: true, rollNo: true, stage: true, isHeld: true, balanceQty: true } },
-    },
+  fabricIssue: { select: FABRIC_ISSUE_SELECT },
+  extraFabricIssues: {
+    orderBy: { lineNo: 'asc' },
+    select: { lineNo: true, fabricIssue: { select: FABRIC_ISSUE_SELECT } },
   },
   excessApproval: {
     select: {
@@ -238,6 +328,30 @@ const check = (code, passed, message, detail = {}) => ({
   message,
   ...detail,
 });
+
+/**
+ * Every fabric issue the pieces were cut from, first one first, each once.
+ * `fabricIssueIds` when the caller sent the list; the single `fabricIssueId`
+ * every caller before it sends otherwise.
+ */
+export function fabricIssueIdsOf(input) {
+  const ids = input.fabricIssueIds?.length
+    ? input.fabricIssueIds
+    : input.fabricIssueId ? [input.fabricIssueId] : [];
+  return [...new Set(ids.filter(Boolean))];
+}
+
+/**
+ * Checks 6 and 7 over several fabric issues: one result, failing on the first
+ * issue that fails, and otherwise saying what each one passed on.
+ */
+function combineChecks(code, results) {
+  const failed = results.find((r) => !r.passed);
+  if (failed) return failed;
+  return check(code, true, results.map((r) => r.message).join(' '), {
+    perIssue: results,
+  });
+}
 
 /**
  * Runs all nine verifications against a proposed cutting issue.
@@ -301,19 +415,26 @@ export async function verify(input, tx = prisma) {
       })
     : null;
 
+  /*
+   * PLANNING AND ITS APPROVAL ARE OPTIONAL (checks 3-5).
+   *
+   * Cutting may start before the plan is drawn or signed. Where an approved
+   * plan exists it is still used - linked to the challan, and its quantity is
+   * the ceiling in check 8. Without one, check 8 measures against the order's
+   * own quantity instead. Only an approval the caller NAMES has to be approved:
+   * a named pending or rejected version is a mistake, not an absence.
+   */
   results.push(
     check(
       'PLANNING_EXISTS',
-      Boolean(planning),
+      Boolean(order),
       !order
         ? 'Cannot be checked - there is no order.'
         : planning
           ? `Plan ${planning.planNo} covers this order` +
             (planning.containerNo ? ` and container ${planning.containerNo}.` : '.')
-          : `No plan exists for ${order.orderNo}` +
-            (input.containerNo ? ` and container ${input.containerNo}.` : '.') +
-            ' Cutting cannot be issued against an unplanned order.',
-      { planNo: planning?.planNo ?? null, planningId: planning?.id ?? null },
+          : `No plan for ${order.orderNo} - optional, the order quantity is the limit.`,
+      { planNo: planning?.planNo ?? null, planningId: planning?.id ?? null, optional: true },
     ),
   );
 
@@ -334,40 +455,48 @@ export async function verify(input, tx = prisma) {
   results.push(
     check(
       'PLAN_APPROVAL_EXISTS',
-      Boolean(approval),
+      Boolean(order),
       !order
         ? 'Cannot be checked - there is no order.'
         : approval
           ? `${approval.approvalNo} is version ${approval.round} of the plan approval.`
-          : `No plan approval exists for ${order.orderNo}` +
-            (input.containerNo ? ` / ${input.containerNo}` : '') +
-            '. The plan has to be submitted for approval before anything is cut.',
-      { approvalNo: approval?.approvalNo ?? null, version: approval?.round ?? null },
+          : `No plan approval for ${order.orderNo} - optional.`,
+      {
+        approvalNo: approval?.approvalNo ?? null,
+        version: approval?.round ?? null,
+        optional: true,
+        // Cutting goes ahead without one, but the supervisor is told.
+        warning: Boolean(order) && !approval,
+      },
     ),
   );
 
   // --- 5. Approval is APPROVED --------------------------------------------
-  // The LATEST version has to be the approved one. An order whose v1 was
-  // approved and whose v2 is pending is an order somebody has changed their
-  // mind about, and cutting to v1 would cut to a plan nobody now believes in.
+  // Only the LATEST version counts, and only an approved one is linked. One
+  // that is pending or rejected is passed over unless the caller named it.
   const approvalOk = Boolean(approval) && approval.approvalStatus === 'APPROVED';
+  const namedButNotApproved = Boolean(input.planApprovalId) && !approvalOk;
   results.push(
     check(
       'APPROVAL_IS_APPROVED',
-      approvalOk,
-      !approval
-        ? 'Cannot be checked - there is no plan approval.'
-        : approvalOk
-          ? `Version ${approval.round} was approved on ` +
-            `${new Date(approval.approvedDate).toISOString().slice(0, 10)}` +
-            (approval.approvedByName ? ` by ${approval.approvedByName}.` : '.')
-          : `Version ${approval.round} is ${approval.approvalStatus.toLowerCase()}` +
-            (approval.approvalStatus === 'REJECTED'
-              ? `: ${approval.rejectionReason}. Rectify it and get the new version approved.`
-              : '. It has to be approved before cutting.'),
+      Boolean(order) && !namedButNotApproved,
+      !order
+        ? 'Cannot be checked - there is no order.'
+        : !approval
+          ? 'No plan approval - optional.'
+          : approvalOk
+            ? `Version ${approval.round} was approved on ` +
+              `${istDate(approval.approvedDate)}` +
+              (approval.approvedByName ? ` by ${approval.approvedByName}.` : '.')
+            : `Version ${approval.round} is ${approval.approvalStatus.toLowerCase()}` +
+              (namedButNotApproved
+                ? '. Choose an approved version, or cut without one.'
+                : ' - not linked; cutting goes ahead without it.'),
       {
         approvalStatus: approval?.approvalStatus ?? null,
         approvedDate: approval?.approvedDate ?? null,
+        optional: true,
+        warning: Boolean(order) && !approvalOk && !namedButNotApproved,
       },
     ),
   );
@@ -389,6 +518,10 @@ export async function verify(input, tx = prisma) {
   const reconciliation = verifyRemainder(input);
   results.push(reconciliation.result);
 
+  // --- 11. Cut pieces checked before stitching ----------------------------
+  const pieces = await verifyPiecesChecked(tx, { order, input, cutting });
+  results.push(pieces.result);
+
   const failures = results.filter((r) => !r.passed);
 
   return {
@@ -399,13 +532,60 @@ export async function verify(input, tx = prisma) {
     resolved: {
       order,
       planning,
-      approval,
+      // Only an approved version is ever linked to the challan.
+      approval: approvalOk ? approval : null,
       fabricIssue: stockCheck.fabricIssue,
+      fabricIssues: stockCheck.fabricIssues,
       jobWork: processCheck.jobWork,
       excess: quantity.assessment,
       permittedQty: quantity.permittedQty,
       reconciliation: reconciliation.figures,
+      pieces: pieces.position,
     },
+  };
+}
+
+/**
+ * Check 11. ONLY RECEIVED PIECES GO TO STITCHING.
+ *
+ * What may be issued is the good pieces counted in on Cut Pieces Receipts,
+ * less any defective pieces pulled out of them, less what earlier challans
+ * already sent.
+ *
+ * Like check 10, a challan that has not stated its pieces yet has not reached
+ * this check rather than failing it.
+ */
+async function verifyPiecesChecked(tx, { order, input, cutting }) {
+  if (!order) {
+    return { position: null, result: check('PIECES_CHECKED', false, 'Cannot be checked - there is no order.') };
+  }
+
+  const position = await piecesPosition(tx, { orderId: order.id, excludeIssueId: input.excludeId });
+  const ready = D(position.pcsReadyToIssue);
+  const detail = {
+    pcsReadyToIssue: ready.toFixed(4),
+    cuttingNow: cutting.toFixed(4),
+  };
+
+  if (cutting.lte(0)) {
+    return {
+      position,
+      result: check('PIECES_CHECKED', true, `${ready.toFixed(0)} cut pieces are ready for stitching.`, detail),
+    };
+  }
+
+  const ok = cutting.lte(ready);
+  return {
+    position,
+    result: check(
+      'PIECES_CHECKED',
+      ok,
+      ok
+        ? `${cutting.toFixed(0)} of the ${ready.toFixed(0)} cut pieces ready for stitching.`
+        : `Only ${ready.lessThan(0) ? 0 : ready.toFixed(0)} cut pieces are ready for stitching; ` +
+            `${cutting.toFixed(0)} cannot be issued. Receive the cut pieces on a Cut Pieces Receipt first.`,
+      { ...detail, field: 'cuttingPcsIssued' },
+    ),
   };
 }
 
@@ -434,9 +614,9 @@ function verifyRemainder(input) {
       result: check(
         'REMAINDER_RECONCILES',
         true,
-        'No fabric quantities have been entered yet, so there is nothing to reconcile. ' +
-          'They are required before this challan can be posted.',
-        { ...figures, notYetEntered: true },
+        'The fabric is accounted for on the Cut Pieces Receipt, where the pieces were counted ' +
+          'in - this challan moves no cloth.',
+        { ...figures, notYetEntered: true, accountedOnReceipt: true },
       ),
     };
   }
@@ -448,7 +628,8 @@ function verifyRemainder(input) {
         'REMAINDER_RECONCILES',
         true,
         `${figures.issued} issued = ${figures.consumed} consumed + ${figures.remainder} ` +
-          `returned + ${figures.wastage} wastage + ${figures.fabricDamage} damaged.`,
+          `returned + ${figures.remnant} remnants + ${figures.wastage} wastage + ` +
+          `${figures.fabricDamage} damaged.`,
         figures,
       ),
     };
@@ -460,8 +641,8 @@ function verifyRemainder(input) {
       'REMAINDER_RECONCILES',
       false,
       `${figures.issued} came onto the cutting floor and ${figures.accounted} is accounted for ` +
-        `(${figures.consumed} consumed + ${figures.remainder} returned + ${figures.wastage} ` +
-        `wastage). ` +
+        `(${figures.consumed} consumed + ${figures.remainder} returned + ${figures.remnant} ` +
+        `remnants + ${figures.wastage} wastage + ${figures.fabricDamage} damaged). ` +
         (D(figures.differenceQty).greaterThan(0)
           ? `${figures.unaccountedQty} is unaccounted for. Enter the wastage explicitly - it is ` +
             'never inferred.'
@@ -480,7 +661,18 @@ function verifyRemainder(input) {
  * stage is what says so.
  */
 async function verifyFabricProcess(tx, input) {
-  if (!input.fabricIssueId) {
+  const ids = fabricIssueIdsOf(input);
+  if (ids.length <= 1) return verifyFabricProcessOf(tx, ids[0]);
+  const each = [];
+  for (const id of ids) each.push(await verifyFabricProcessOf(tx, id));
+  return {
+    jobWork: each.flatMap((c) => c.jobWork ?? []),
+    result: combineChecks('FABRIC_PROCESS_COMPLETE', each.map((c) => c.result)),
+  };
+}
+
+async function verifyFabricProcessOf(tx, fabricIssueId) {
+  if (!fabricIssueId) {
     // Not every cutting issue names its fabric issue - the workbook's own
     // samples do not always - so this is reported rather than failed. Check 7
     // is where the absence actually bites.
@@ -496,7 +688,7 @@ async function verifyFabricProcess(tx, input) {
   }
 
   const fabricIssue = await tx.fabricIssue.findFirst({
-    where: { id: input.fabricIssueId, deletedAt: null },
+    where: { id: fabricIssueId, deletedAt: null },
     include: {
       roll: { select: { id: true, rollNo: true, stage: true, isHeld: true } },
       dyeIssues: {
@@ -665,21 +857,42 @@ async function verifyFabricProcess(tx, input) {
  * this order.
  */
 async function verifyStock(tx, input, cutting) {
-  if (!input.fabricIssueId) {
+  const ids = fabricIssueIdsOf(input);
+  if (ids.length <= 1) {
+    const one = await verifyStockOf(tx, ids[0], input, cutting);
+    return { ...one, fabricIssues: one.fabricIssue ? [one.fabricIssue] : [] };
+  }
+  const each = [];
+  for (const id of ids) each.push(await verifyStockOf(tx, id, input, cutting));
+  return {
+    fabricIssue: each[0].fabricIssue,
+    fabricIssues: each.map((c) => c.fabricIssue).filter(Boolean),
+    result: combineChecks('STOCK_AVAILABLE', each.map((c) => c.result)),
+  };
+}
+
+async function verifyStockOf(tx, fabricIssueId, input, cutting) {
+  if (!fabricIssueId) {
+    // Cutting goes to stitching in pieces. The cloth they were cut from was
+    // accounted for on the Cut Pieces Receipt, so a challan with no fabric
+    // figures needs no fabric issue. One that does carry fabric still does.
+    const carriesFabric = D(input.issuedQty ?? 0).greaterThan(0);
     return {
       fabricIssue: null,
       result: check(
         'STOCK_AVAILABLE',
-        false,
-        'No fabric issue is named. Cutting has to be issued against fabric that was drawn from ' +
-          'the store, or nothing reconciles.',
-        { field: 'fabricIssueId' },
+        !carriesFabric,
+        carriesFabric
+          ? 'Fabric quantities are entered but no fabric issue is named, so there is no cloth ' +
+              'on the cutting floor to account for them against.'
+          : 'Pieces only - the fabric was accounted for on the Cut Pieces Receipt.',
+        { field: 'fabricIssueId', piecesOnly: !carriesFabric },
       ),
     };
   }
 
   const fabricIssue = await tx.fabricIssue.findFirst({
-    where: { id: input.fabricIssueId, deletedAt: null },
+    where: { id: fabricIssueId, deletedAt: null },
     include: { roll: { select: { id: true, rollNo: true, balanceQty: true, uom: true } } },
   });
 
@@ -718,7 +931,11 @@ async function verifyStock(tx, input, cutting) {
   // them they cannot cut more than was issued.
   const claimed = await tx.cuttingIssue.aggregate({
     where: {
-      fabricIssueId: fabricIssue.id,
+      // As the first issue or a further one.
+      OR: [
+        { fabricIssueId: fabricIssue.id },
+        { extraFabricIssues: { some: { fabricIssueId: fabricIssue.id } } },
+      ],
       deletedAt: null,
       status: { not: 'CANCELLED' },
       ...(input.excludeId ? { id: { not: input.excludeId } } : {}),
@@ -757,19 +974,16 @@ async function verifyStock(tx, input, cutting) {
  * from `excess_rules` - there is no 2% written down here.
  */
 async function verifyQuantity(tx, { order, planning, input, cutting }) {
-  const cannotCheck = !order || !planning;
-
-  if (cannotCheck) {
-    const why = !order ? 'there is no order' : 'there is no plan';
+  if (!order) {
     return {
       permittedQty: null,
       assessment: null,
       withinResult: check(
         'WITHIN_PERMITTED_QTY',
         false,
-        `Cannot be checked - ${why} to measure the quantity against.`,
+        'Cannot be checked - there is no order to measure the quantity against.',
       ),
-      excessResult: check('EXCESS_AUTHORISED', false, `Cannot be checked - ${why}.`),
+      excessResult: check('EXCESS_AUTHORISED', false, 'Cannot be checked - there is no order.'),
     };
   }
 
@@ -788,7 +1002,10 @@ async function verifyQuantity(tx, { order, planning, input, cutting }) {
    * over-allotment check already measures against the order.
    */
   const unitAllotment = D(input.unitWiseCuttingPcsToBeIssued ?? 0);
-  const base = unitAllotment.greaterThan(0) ? unitAllotment : D(planning.plannedQty);
+  // With no plan (planning is optional) the order's own quantity is the base.
+  const base = unitAllotment.greaterThan(0)
+    ? unitAllotment
+    : D(planning?.plannedQty ?? order.orderQty);
 
   // Everything else already cut on this order and container, so two challans
   // cannot each be "within the plan" while together exceeding it.
@@ -885,14 +1102,14 @@ function project(ci) {
 //  QUERIES
 // ===========================================================================
 
-export async function list(query) {
+function listWhere(query) {
   const {
-    page, pageSize, skip, take, orderBy, search, includeDeleted,
+    search, includeDeleted,
     status, orderId, styleId, firmName, containerNo, planApprovalId, isLocked,
     dateFrom, dateTo,
   } = query;
 
-  const where = {
+  return {
     ...(includeDeleted ? {} : { deletedAt: null }),
     ...(status ? { status } : {}),
     ...(orderId ? { orderId } : {}),
@@ -911,6 +1128,11 @@ export async function list(query) {
       : {}),
     ...searchFilter(search, SEARCH),
   };
+}
+
+export async function list(query) {
+  const { page, pageSize, skip, take, orderBy } = query;
+  const where = listWhere(query);
 
   const [rows, total, totals] = await Promise.all([
     prisma.cuttingIssue.findMany({ where, orderBy, skip, take, include: LIST_INCLUDE }),
@@ -941,9 +1163,12 @@ export async function getById(id) {
   if (!ci) throw ApiError.notFound('Cutting issue');
 
   const workflow = await engine.statusOf('CUTTING_ISSUE', id);
+  const fabricIssues = fabricIssuesOf(ci);
+  const fabricIssueNo = joinNos(fabricIssues, (f) => f.issueNo);
 
   return {
     ...project(ci),
+    fabricIssues,
     workflow,
     /** The chain this challan sits at the end of - the whole pipeline. */
     traceability: {
@@ -951,7 +1176,7 @@ export async function getById(id) {
         ci.order?.orderNo,
         ci.planning?.planNo,
         ci.planApproval?.approvalNo,
-        ci.fabricIssue?.issueNo,
+        fabricIssueNo,
         ci.challanNo,
       ]
         .filter(Boolean)
@@ -962,8 +1187,8 @@ export async function getById(id) {
       planNo: ci.planning?.planNo ?? null,
       approvalNo: ci.planApproval?.approvalNo ?? null,
       approvalVersion: ci.planApproval?.round ?? null,
-      fabricIssueNo: ci.fabricIssue?.issueNo ?? null,
-      rollNo: ci.fabricIssue?.roll?.rollNo ?? null,
+      fabricIssueNo,
+      rollNo: joinNos(fabricIssues, (f) => f.roll?.rollNo),
     },
     editable: {
       canEdit: !ci.isLocked,
@@ -983,27 +1208,12 @@ export async function getById(id) {
 //  COMMANDS
 // ===========================================================================
 
-/**
- * Thread, labels and other trims sent with the cut pieces, cleaned to
- * [{ item, description, qty, uom }]. Anything that is not such a line is
- * dropped, so a stray value in the column can never break the challan.
- */
-function accessoryLines(value) {
-  if (!Array.isArray(value)) return [];
-  return value
-    .filter((a) => a && a.item && a.uom && a.qty !== undefined && a.qty !== null)
-    .map((a) => ({
-      item: String(a.item),
-      description: a.description ? String(a.description) : null,
-      qty: D(a.qty).toDecimalPlaces(4).toFixed(),
-      uom: String(a.uom),
-    }));
-}
-
 // Container No is typed at Planning and inherited here. See planning.service.js.
 async function validateDropdowns(data) {
   if (data.firmName !== undefined) {
-    await assertValueInList('StitchingUnit', data.firmName, { field: 'firmName', required: true });
+    // Optional: cutting is not tracked by unit. A unit that IS named must
+    // still be a real one.
+    await assertValueInList('StitchingUnit', data.firmName, { field: 'firmName' });
   }
 }
 
@@ -1025,6 +1235,12 @@ export async function create(input, actorId) {
   }
 
   const ci = await prisma.$transaction(async (tx) => {
+    const panels = await derivePanels(
+      tx,
+      input.styleId ?? order.styleId,
+      input.cuttingPcsIssued ?? 0,
+      input.handleIssued,
+    );
     const challanNo = input.challanNo?.trim() || (await nextNumber('CUTTING_ISSUE', { tx }));
     const clash = await tx.cuttingIssue.findUnique({
       where: { challanNo },
@@ -1032,7 +1248,7 @@ export async function create(input, actorId) {
     });
     if (clash) throw ApiError.conflict('This challan number already exists', { field: 'challanNo' });
 
-    return tx.cuttingIssue.create({
+    const created = await tx.cuttingIssue.create({
       data: {
         challanNo,
         issueDate: input.issueDate ? new Date(input.issueDate) : new Date(),
@@ -1041,17 +1257,18 @@ export async function create(input, actorId) {
         // Same reason as the ceiling above: a cutting plan's pieces live in
         // plannedQty now, and plannedCuttingPcs is zero on one.
         plannedCutting: D(input.plannedCutting ?? planning?.plannedQty ?? 0),
-        firmName: input.firmName,
+        firmName: input.firmName ?? '',
         unitWiseCuttingPcsToBeIssued: D(input.unitWiseCuttingPcsToBeIssued ?? 0),
         cuttingPcsIssued: D(input.cuttingPcsIssued ?? 0),
         cuttingPcsDamaged: D(input.cuttingPcsDamaged ?? 0),
-        handleIssued: D(input.handleIssued ?? 0),
         accessories: accessoryLines(input.accessories),
+        ...panels,
         // C6 - the fabric equation. Stored as given; balanced at posting, not
         // at creation, so a draft can be built up a field at a time.
         issuedQty: D(input.issuedQty ?? 0),
         consumedQty: D(input.consumedQty ?? 0),
         remainderQty: D(input.remainderQty ?? 0),
+        remnantQty: D(input.remnantQty ?? 0),
         wastageQty: D(input.wastageQty ?? 0),
         fabricDamageQty: D(input.fabricDamageQty ?? 0),
         fabricUom: input.fabricUom ?? 'Mtrs',
@@ -1061,13 +1278,15 @@ export async function create(input, actorId) {
         remarks: input.remarks ?? null,
         planningId: input.planningId ?? planning?.id ?? null,
         planApprovalId: input.planApprovalId ?? approval?.id ?? null,
-        fabricIssueId: input.fabricIssueId ?? null,
+        fabricIssueId: fabricIssueIdsOf(input)[0] ?? null,
         excessApprovalId: input.excessApprovalId ?? null,
         createdById: actorId,
         updatedById: actorId,
       },
       include: LIST_INCLUDE,
     });
+    await writeExtraFabricIssues(tx, created.id, fabricIssueIdsOf(input));
+    return created;
   });
 
   await engine.record(prisma, {
@@ -1077,7 +1296,7 @@ export async function create(input, actorId) {
     action: 'SUBMITTED',
     toStatus: 'DRAFT',
     actor: { userId: actorId },
-    remarks: `Drafted for ${order.orderNo}, ${input.firmName}`,
+    remarks: `Drafted for ${order.orderNo}${input.firmName ? `, ${input.firmName}` : ''}`,
   });
 
   return { ...project(ci), verification };
@@ -1091,54 +1310,92 @@ export async function update(id, input, actorId) {
 
   await validateDropdowns(input);
 
-  const ci = await prisma.cuttingIssue.update({
-    where: { id },
-    data: {
-      ...(input.issueDate !== undefined ? { issueDate: new Date(input.issueDate) } : {}),
-      ...(input.orderId !== undefined ? { orderId: input.orderId } : {}),
-      ...(input.styleId !== undefined ? { styleId: input.styleId } : {}),
-      ...(input.plannedCutting !== undefined
-        ? { plannedCutting: D(input.plannedCutting) }
-        : {}),
-      ...(input.firmName !== undefined ? { firmName: input.firmName } : {}),
-      ...(input.unitWiseCuttingPcsToBeIssued !== undefined
-        ? { unitWiseCuttingPcsToBeIssued: D(input.unitWiseCuttingPcsToBeIssued) }
-        : {}),
-      ...(input.cuttingPcsIssued !== undefined
-        ? { cuttingPcsIssued: D(input.cuttingPcsIssued) }
-        : {}),
-      ...(input.cuttingPcsDamaged !== undefined
-        ? { cuttingPcsDamaged: D(input.cuttingPcsDamaged) }
-        : {}),
-      ...(input.handleIssued !== undefined ? { handleIssued: D(input.handleIssued) } : {}),
-      ...(input.accessories !== undefined
-        ? { accessories: accessoryLines(input.accessories) }
-        : {}),
-      // C6 - the fabric equation. Individually settable so a supervisor can
-      // fill the four boxes as the count comes in; the balance is enforced at
-      // posting, and by cutting_issues_remainder_reconciles at every write.
-      ...(input.issuedQty !== undefined ? { issuedQty: D(input.issuedQty) } : {}),
-      ...(input.consumedQty !== undefined ? { consumedQty: D(input.consumedQty) } : {}),
-      ...(input.remainderQty !== undefined ? { remainderQty: D(input.remainderQty) } : {}),
-      ...(input.wastageQty !== undefined ? { wastageQty: D(input.wastageQty) } : {}),
-      ...(input.fabricDamageQty !== undefined
-        ? { fabricDamageQty: D(input.fabricDamageQty) }
-        : {}),
-      ...(input.fabricUom !== undefined ? { fabricUom: input.fabricUom } : {}),
-      ...(input.containerNo !== undefined ? { containerNo: input.containerNo } : {}),
-      ...(input.remarks !== undefined ? { remarks: input.remarks } : {}),
-      ...(input.planningId !== undefined ? { planningId: input.planningId } : {}),
-      ...(input.planApprovalId !== undefined ? { planApprovalId: input.planApprovalId } : {}),
-      ...(input.fabricIssueId !== undefined ? { fabricIssueId: input.fabricIssueId } : {}),
-      ...(input.excessApprovalId !== undefined
-        ? { excessApprovalId: input.excessApprovalId }
-        : {}),
-      updatedById: actorId,
-    },
-    include: LIST_INCLUDE,
+  // Re-derived whenever the pieces or the style could have changed, so the
+  // panel count never drifts from the bags it was multiplied from.
+  const panels =
+    input.cuttingPcsIssued !== undefined || input.styleId !== undefined || input.handleIssued !== undefined
+      ? await derivePanels(
+          prisma,
+          input.styleId ?? existing.styleId,
+          input.cuttingPcsIssued ?? existing.cuttingPcsIssued,
+          input.handleIssued ?? existing.handleIssued,
+        )
+      : {};
+
+  // The list, when sent, replaces the challan's fabric issues outright.
+  const fabricIds = input.fabricIssueIds !== undefined ? fabricIssueIdsOf(input) : null;
+
+  const ci = await prisma.$transaction(async (tx) => {
+    if (fabricIds) await writeExtraFabricIssues(tx, id, fabricIds);
+    return tx.cuttingIssue.update({
+      where: { id },
+      data: {
+        ...(input.issueDate !== undefined ? { issueDate: new Date(input.issueDate) } : {}),
+        ...(input.orderId !== undefined ? { orderId: input.orderId } : {}),
+        ...(input.styleId !== undefined ? { styleId: input.styleId } : {}),
+        ...(input.plannedCutting !== undefined
+          ? { plannedCutting: D(input.plannedCutting) }
+          : {}),
+        ...(input.firmName !== undefined ? { firmName: input.firmName ?? '' } : {}),
+        ...(input.unitWiseCuttingPcsToBeIssued !== undefined
+          ? { unitWiseCuttingPcsToBeIssued: D(input.unitWiseCuttingPcsToBeIssued) }
+          : {}),
+        ...(input.cuttingPcsIssued !== undefined
+          ? { cuttingPcsIssued: D(input.cuttingPcsIssued) }
+          : {}),
+        ...(input.accessories !== undefined
+          ? { accessories: accessoryLines(input.accessories) }
+          : {}),
+        ...(input.cuttingPcsDamaged !== undefined
+          ? { cuttingPcsDamaged: D(input.cuttingPcsDamaged) }
+          : {}),
+        ...panels,
+        // C6 - the fabric equation. Individually settable so a supervisor can
+        // fill the four boxes as the count comes in; the balance is enforced at
+        // posting, and by cutting_issues_remainder_reconciles at every write.
+        ...(input.issuedQty !== undefined ? { issuedQty: D(input.issuedQty) } : {}),
+        ...(input.consumedQty !== undefined ? { consumedQty: D(input.consumedQty) } : {}),
+        ...(input.remainderQty !== undefined ? { remainderQty: D(input.remainderQty) } : {}),
+        ...(input.remnantQty !== undefined ? { remnantQty: D(input.remnantQty) } : {}),
+        ...(input.wastageQty !== undefined ? { wastageQty: D(input.wastageQty) } : {}),
+        ...(input.fabricDamageQty !== undefined
+          ? { fabricDamageQty: D(input.fabricDamageQty) }
+          : {}),
+        ...(input.fabricUom !== undefined ? { fabricUom: input.fabricUom } : {}),
+        ...(input.containerNo !== undefined ? { containerNo: input.containerNo } : {}),
+        ...(input.remarks !== undefined ? { remarks: input.remarks } : {}),
+        ...(input.planningId !== undefined ? { planningId: input.planningId } : {}),
+        ...(input.planApprovalId !== undefined ? { planApprovalId: input.planApprovalId } : {}),
+        ...(fabricIds
+          ? { fabricIssueId: fabricIds[0] ?? null }
+          : input.fabricIssueId !== undefined ? { fabricIssueId: input.fabricIssueId } : {}),
+        ...(input.excessApprovalId !== undefined
+          ? { excessApprovalId: input.excessApprovalId }
+          : {}),
+        updatedById: actorId,
+      },
+      include: { ...LIST_INCLUDE, extraFabricIssues: { orderBy: { lineNo: 'asc' } } },
+    });
   });
 
-  return { ...project(ci), verification: await verify({ ...ci, excludeId: id }) };
+  return {
+    ...project(ci),
+    verification: await verify({ ...ci, fabricIssueIds: fabricIssueIdsOnRow(ci), excludeId: id }),
+  };
+}
+
+/** A saved challan's fabric issues, as `verify()` takes them. */
+const fabricIssueIdsOnRow = (ci) =>
+  [ci.fabricIssueId, ...(ci.extraFabricIssues ?? []).map((l) => l.fabricIssueId)].filter(Boolean);
+
+/** The second fabric issue onwards, replacing whatever the challan had. */
+async function writeExtraFabricIssues(tx, cuttingIssueId, ids) {
+  await tx.cuttingIssueFabricIssue.deleteMany({ where: { cuttingIssueId } });
+  if (ids.length > 1) {
+    await tx.cuttingIssueFabricIssue.createMany({
+      data: ids.slice(1).map((fabricIssueId, i) => ({ cuttingIssueId, lineNo: i + 2, fabricIssueId })),
+    });
+  }
 }
 
 /**
@@ -1167,14 +1424,17 @@ export async function update(id, input, actorId) {
 export async function post(id, input, actor) {
   const existing = await prisma.cuttingIssue.findFirst({
     where: { id, deletedAt: null },
-    include: { order: { select: { orderNo: true } } },
+    include: {
+      order: { select: { orderNo: true } },
+      extraFabricIssues: { orderBy: { lineNo: 'asc' } },
+    },
   });
   if (!existing) throw ApiError.notFound('Cutting issue');
 
   if (existing.postedAt) {
     throw ApiError.conflict(
       `${existing.challanNo} was posted on ` +
-        `${new Date(existing.postedAt).toISOString().slice(0, 10)} and cannot be posted again.`,
+        `${istDate(existing.postedAt)} and cannot be posted again.`,
       { postedAt: existing.postedAt },
     );
   }
@@ -1185,25 +1445,15 @@ export async function post(id, input, actor) {
   const excessApprovalId = input?.excessApprovalId ?? existing.excessApprovalId ?? null;
 
   /**
-   * C6 - a challan that moves no cloth is not a cutting issue.
+   * FABRIC IS ACCOUNTED FOR ON THE CUT PIECES RECEIPT NOW.
    *
-   * The tenth check reports an unentered equation rather than failing it, so
-   * that a half-built draft does not show a red cross against a box nobody has
-   * reached yet. THIS is where the absence bites: posting requires the
-   * quantities, and requires them to balance.
+   * A cutting issue sends checked pieces to stitching. The cloth they were cut
+   * from came off the cutting floor when the pieces were counted in, so a
+   * challan normally carries no fabric figures and moves no stock. One drafted
+   * before that change, with figures already on it, still posts them - the
+   * tenth check holds it to the equation exactly as before.
    */
-  if (!D(existing.issuedQty).greaterThan(0)) {
-    throw ApiError.badRequest(
-      `${existing.challanNo} has no fabric quantities. Enter what came onto the cutting floor, ` +
-        'what was consumed, what is being returned and what was wasted before posting - the ' +
-        'four have to reconcile and the wastage is never inferred.',
-      {
-        field: 'issuedQty',
-        code: ERROR_CODES.VERIFICATION_FAILED,
-        required: ['issuedQty', 'consumedQty', 'remainderQty', 'wastageQty'],
-      },
-    );
-  }
+  const carriesFabric = D(existing.issuedQty).greaterThan(0);
 
   const posted = await prisma.$transaction(async (tx) => {
     // THE TEN CHECKS, on the transaction, against rows it has locked. Two
@@ -1215,13 +1465,18 @@ export async function post(id, input, actor) {
         styleId: existing.styleId,
         planningId: existing.planningId,
         planApprovalId: existing.planApprovalId,
-        fabricIssueId: existing.fabricIssueId,
+        fabricIssueIds: fabricIssueIdsOnRow(existing),
         // C6 - the fabric equation is checked against the stored figures, on
         // the transaction, immediately before the ledger is written.
         issuedQty: existing.issuedQty,
         consumedQty: existing.consumedQty,
         remainderQty: existing.remainderQty,
+        remnantQty: existing.remnantQty,
         wastageQty: existing.wastageQty,
+        // Was missing: a challan that recorded fabric damage reconciled on the
+        // preview and then failed the same check here, because the posting
+        // re-ran the equation without its fourth term.
+        fabricDamageQty: existing.fabricDamageQty,
         containerNo: existing.containerNo,
         firmName: existing.firmName,
         unitWiseCuttingPcsToBeIssued: existing.unitWiseCuttingPcsToBeIssued,
@@ -1277,11 +1532,32 @@ export async function post(id, input, actor) {
      * quantity of metres that nobody can trace to a receipt. That is what
      * `reuse the existing roll model` means in practice.
      */
-    const ledger = await postFabricMovements(tx, { issue: existing, verification, actor });
+    const ledger = carriesFabric
+      ? await postFabricMovements(tx, { issue: existing, verification, actor })
+      : { moved: false, itemId: null };
+
+    // Planned vs actual, against the style's average AS IT STANDS TODAY, and
+    // then frozen - the efficiency report reads these columns, not the style.
+    const style = await tx.style.findUnique({
+      where: { id: existing.styleId },
+      select: { avgFabricUtilizationPerPc: true },
+    });
+    const eff = cuttingEfficiency({
+      goodPcs: existing.cuttingPcsIssued,
+      damagedPcs: existing.cuttingPcsDamaged,
+      stdPerPc: style?.avgFabricUtilizationPerPc,
+      consumedQty: existing.consumedQty,
+      wastageQty: existing.wastageQty,
+      fabricDamageQty: existing.fabricDamageQty,
+    });
 
     await tx.cuttingIssue.update({
       where: { id },
       data: {
+        stdConsumptionPerPc: eff.stdPerPc,
+        plannedConsumptionQty: eff.planned,
+        actualConsumptionQty: eff.actual,
+        cuttingEfficiency: eff.efficiency,
         postedAt,
         postedById: actor.userId,
         postedByName: actor.fullName,
@@ -1311,7 +1587,7 @@ export async function post(id, input, actor) {
       documentId: id,
       submittedTo: actor.fullName,
       actor,
-      remarks: `Posted: ${D(existing.cuttingPcsIssued).toFixed(0)} pcs to ${existing.firmName}`,
+      remarks: `Posted: ${D(existing.cuttingPcsIssued).toFixed(0)} pcs to ${existing.firmName || 'stitching'}`,
     });
 
     await engine.approve(tx, {
@@ -1319,7 +1595,7 @@ export async function post(id, input, actor) {
       documentId: id,
       actor,
       remarks:
-        `Cut and issued to ${existing.firmName}` +
+        `Cut and issued to ${existing.firmName || 'stitching'}` +
         (assessment && !assessment.within
           ? ` - ${assessment.overLimitQty} pcs over the permitted quantity, authorised.`
           : '.'),
@@ -1337,161 +1613,36 @@ export async function post(id, input, actor) {
 }
 
 /**
- * C6 - THE LEDGER LEGS, written inside the posting transaction.
- *
- * ---------------------------------------------------------------------------
- *  NO STOCK BALANCE IS TOUCHED HERE.
- *
- *  Both movements go through `postMovement()`, which appends to the ledger and
- *  then RE-DERIVES the balance by aggregating it. Nothing in this function
- *  adds to or subtracts from a stored balance, which is why a stock
- *  reconciliation dry-run after a cutting issue reports zero differences.
- *
- *  WHERE THE FABRIC COMES FROM
- *
- *  The CUTTING FLOOR, not the main store. The Fabric Issue's second leg put it
- *  there. A challan whose fabric issue predates C3/C5 has no such leg - the
- *  cloth left stock entirely on that issue - and there is nothing on the
- *  cutting floor to take out. That is refused by name rather than silently
- *  skipped: posting without the ledger would be bypassing it.
- * ---------------------------------------------------------------------------
+ * C6 - THE LEDGER LEGS for a challan that carries fabric figures - one
+ * drafted before the fabric moved to the Cut Pieces Receipt. The legs
+ * themselves are written by the shared postCuttingFabric().
  *
  * @param {import('@prisma/client').Prisma.TransactionClient} tx
  */
 async function postFabricMovements(tx, { issue, verification, actor }) {
   const fabricIssue = verification.resolved.fabricIssue;
-
   if (!fabricIssue) {
     throw new ApiError(
       409,
-      `${issue.challanNo} names no fabric issue, so there is no cloth on the cutting floor to ` +
-        'account for. A cutting issue moves stock now: it has to say which issue put the fabric ' +
-        'there.',
+      `${issue.challanNo} carries fabric quantities but names no fabric issue, so there is no ` +
+        'cloth on the cutting floor to account for them against.',
       { code: ERROR_CODES.VERIFICATION_FAILED, details: { field: 'fabricIssueId' } },
     );
   }
-
-  const roll = await tx.fabricRoll.findUnique({
-    where: { id: fabricIssue.roll?.id ?? fabricIssue.rollId },
-    include: { inventoryItem: { select: { id: true, itemCategory: true } } },
-  });
-
-  if (!roll?.inventoryItemId) {
-    throw ApiError.conflict(
-      `Roll ${roll?.rollNo ?? ''} is not linked to a stock item, so the cutting movements could ` +
-        'not be written to the ledger.',
-      { code: ERROR_CODES.VERIFICATION_FAILED },
-    );
-  }
-
-  const from = issue.cuttingLocation ?? 'CUTTING FLOOR';
-
-  // A fabric issue raised before the in-process locations existed left nothing
-  // at the cutting floor to draw down. Say so, rather than posting a challan
-  // with no ledger behind it.
-  if (!fabricIssue.inProcessLocation) {
-    throw new ApiError(
-      409,
-      `Fabric issue ${fabricIssue.issueNo} predates the cutting-floor stock location, so there ` +
-        `is no balance at ${from} for this challan to consume. Raise a fresh fabric issue ` +
-        'against an approved cutting challan and post against that.',
-      {
-        code: ERROR_CODES.VERIFICATION_FAILED,
-        details: { field: 'fabricIssueId', issueNo: fabricIssue.issueNo, legacyIssue: true },
-      },
-    );
-  }
-
-  const consumed = D(issue.consumedQty);
-  const wastage = D(issue.wastageQty);
-  const fabricDamage = D(issue.fabricDamageQty);
-  const remainder = D(issue.remainderQty);
-
-  const snapshot = {
-    itemCategory: roll.inventoryItem?.itemCategory ?? 'Fabric',
-    colorCode: roll.colorCode,
-    gsm: roll.gsm,
-    content: roll.content,
-    uom: roll.uom,
-  };
-
-  // ---- OUT: EVERYTHING that came onto the floor for this challan ---------
-  //
-  //     OUT (cutting floor) = consumed + wastage + fabric damage + remainder = issuedQty
-  //     IN  (main store)    = remainder
-  //
-  // The remainder is in BOTH legs on purpose, and getting that wrong is what
-  // the end-to-end test caught: taking out only consumption and wastage left
-  // the remainder sitting on the cutting floor AND added it back to the store,
-  // so fifteen metres existed twice and total on-hand was overstated by
-  // exactly the remainder of every challan ever posted.
-  //
-  // Read as a pair the two legs say the true thing: a hundred metres left the
-  // floor, fifteen came back to the rack, and the eighty-five in between is
-  // the cloth that became panels and offcuts. The floor ends at zero for this
-  // challan, which is what "the challan is finished" means physically.
-  const leaving = consumed.plus(wastage).plus(fabricDamage).plus(remainder);
-  if (leaving.greaterThan(0)) {
-    await postMovement(tx, {
-      itemId: roll.inventoryItemId,
-      rollId: roll.id,
-      direction: 'OUT',
-      qty: leaving,
-      rate: roll.rate ?? 0,
-      entryDate: issue.issueDate,
-      location: from,
+  return postCuttingFabric(tx, {
+    doc: {
       documentType: 'CUTTING_ISSUE',
-      documentId: issue.id,
-      documentNo: issue.challanNo,
+      id: issue.id,
+      no: issue.challanNo,
+      date: issue.issueDate,
       orderId: issue.orderId,
-      snapshot,
-      remarks:
-        `Cut on ${issue.challanNo}: ${consumed.toFixed(4)} ${issue.fabricUom} consumed` +
-        (wastage.greaterThan(0) ? `, ${wastage.toFixed(4)} wastage` : '') +
-        (fabricDamage.greaterThan(0) ? `, ${fabricDamage.toFixed(4)} fabric damage` : '') +
-        (remainder.greaterThan(0) ? `, ${remainder.toFixed(4)} returned to store` : ''),
-      actor,
-    });
-  }
-
-  // ---- IN: the remainder, back on the rack, on the SAME roll -------------
-  if (remainder.greaterThan(0)) {
-    await postMovement(tx, {
-      itemId: roll.inventoryItemId,
-      // THE ROLL IDENTITY. Not a new roll and not an anonymous quantity: the
-      // cloth going back is the cloth that came off this roll, and the ledger
-      // says so, so it can still be traced to the GRN that received it.
-      rollId: roll.id,
-      direction: 'IN',
-      qty: remainder,
-      rate: roll.rate ?? 0,
-      entryDate: issue.issueDate,
-      location: DEFAULT_LOCATION,
-      documentType: 'CUTTING_ISSUE',
-      documentId: issue.id,
-      documentNo: issue.challanNo,
-      orderId: issue.orderId,
-      snapshot,
-      remarks:
-        `Remainder returned to store on ${issue.challanNo}: ${remainder.toFixed(4)} ` +
-        `${issue.fabricUom} of roll ${roll.rollNo}`,
-      actor,
-    });
-  }
-
-  // The roll follows its cloth: what is left on it, where it is, and whether
-  // anything remains to cut.
-  await tx.fabricRoll.update({
-    where: { id: roll.id },
-    data: {
-      balanceQty: remainder,
-      location: remainder.greaterThan(0) ? DEFAULT_LOCATION : roll.location,
-      stage: remainder.greaterThan(0) ? 'RAW' : 'CONSUMED',
-      updatedById: actor.userId ?? null,
+      uom: issue.fabricUom,
+      location: issue.cuttingLocation,
     },
+    fabricIssue,
+    figures: issue,
+    actor,
   });
-
-  return { moved: leaving.greaterThan(0) || remainder.greaterThan(0), itemId: roll.inventoryItemId };
 }
 
 /** Cancels a draft. A posted challan cannot be cancelled - the cloth is cut. */
@@ -1537,7 +1688,7 @@ function assertUnlocked(ci, what) {
   throw new ApiError(
     409,
     `${ci.challanNo} was posted on ` +
-      `${new Date(ci.postedAt ?? ci.lockedAt).toISOString().slice(0, 10)} and cannot be ${what}. ` +
+      `${istDate(ci.postedAt ?? ci.lockedAt)} and cannot be ${what}. ` +
       'Cloth has been cut and issued to the unit. This is the last document in the pipeline - ' +
       'there is nothing downstream of it to correct it with, so it does not change.',
     {
@@ -1560,7 +1711,7 @@ function assertUnlocked(ci, what) {
  */
 export async function preview(input) {
   const verification = await verify(input);
-  const { order, planning, approval, fabricIssue, excess: assessment } = verification.resolved;
+  const { order, planning, approval, fabricIssues, excess: assessment } = verification.resolved;
 
   return {
     verification: verification.checks,
@@ -1580,8 +1731,8 @@ export async function preview(input) {
       approvalNo: approval?.approvalNo ?? null,
       approvalVersion: approval?.round ?? null,
       approvalStatus: approval?.approvalStatus ?? null,
-      fabricIssueNo: fabricIssue?.issueNo ?? null,
-      rollNo: fabricIssue?.roll?.rollNo ?? null,
+      fabricIssueNo: joinNos(fabricIssues, (f) => f.issueNo),
+      rollNo: joinNos(fabricIssues, (f) => f.roll?.rollNo),
     },
     /** The excess picture, with every figure the brief asks to be identified. */
     excess: assessment,
@@ -1606,6 +1757,9 @@ export async function printView(id) {
     posted: Boolean(ci.postedAt),
     postedAt: ci.postedAt,
     postedByName: ci.postedByName,
+    /** Who issued the cut pieces to the unit, and the contractor who cut them. */
+    issuedBy: ci.postedByName ?? null,
+    contractor: joinNos([...new Set(fabricIssuesOf(ci).map((f) => f.issuedToName))], (n) => n),
     printable: Boolean(ci.postedAt),
     printWarning: ci.postedAt
       ? null
@@ -1619,6 +1773,7 @@ export async function printView(id) {
       buyerName: ci.order?.buyer?.buyerName ?? null,
       styleNo: ci.style?.styleNo ?? ci.order?.style?.styleNo ?? null,
       styleDescription: ci.style?.styleDescription ?? null,
+      colorCode: ci.order?.colorCode ?? null,
       deliveryDate: ci.order?.buyerDeliveryDate ?? null,
     },
     line: {
@@ -1626,10 +1781,27 @@ export async function printView(id) {
       unitWiseCuttingPcsToBeIssued: D(ci.unitWiseCuttingPcsToBeIssued).toFixed(4),
       cuttingPcsIssued: D(ci.cuttingPcsIssued).toFixed(4),
       handleIssued: D(ci.handleIssued).toFixed(4),
+      panelsIssued: ci.panelsIssued != null ? D(ci.panelsIssued).toFixed(4) : null,
       uom: 'Pcs',
     },
+    /** Panel by panel, as frozen on the challan. Null for a style with no panel list. */
+    panels: Array.isArray(ci.panelBreakdown) ? ci.panelBreakdown : null,
     /** Thread, labels and trims sent with the pieces. Listed, never totalled. */
     accessories: accessoryLines(ci.accessories),
+    spec: ci.style
+      ? {
+          size: [ci.style.bagLength, ci.style.bagWidth, ci.style.bagHeight]
+            .filter((v) => v != null)
+            .map((v) => D(v).toString())
+            .join(' x ') || null,
+          gusset: ci.style.gussetWidth != null ? D(ci.style.gussetWidth).toString() : null,
+          handleDrop: ci.style.handleDrop != null ? D(ci.style.handleDrop).toString() : null,
+          uom: ci.style.dimensionUom,
+          closure: ci.style.closure,
+          printPlacement: ci.style.printPlacement,
+          artworkVersion: ci.style.artworkVersion,
+        }
+      : null,
     excess: ci.excessApproval
       ? {
           baseQty: D(ci.excessApproval.baseQty).toFixed(4),
@@ -1649,13 +1821,13 @@ export async function printView(id) {
       approvalNo: ci.planApproval?.approvalNo ?? null,
       approvalVersion: ci.planApproval?.round ?? null,
       approvedByName: ci.planApproval?.approvedByName ?? null,
-      fabricIssueNo: ci.fabricIssue?.issueNo ?? null,
-      rollNo: ci.fabricIssue?.roll?.rollNo ?? null,
+      fabricIssueNo: joinNos(fabricIssuesOf(ci), (f) => f.issueNo),
+      rollNo: joinNos(fabricIssuesOf(ci), (f) => f.roll?.rollNo),
       chain: [
         ci.order?.orderNo,
         ci.planning?.planNo,
         ci.planApproval?.approvalNo,
-        ci.fabricIssue?.issueNo,
+        joinNos(fabricIssuesOf(ci), (f) => f.issueNo),
         ci.challanNo,
       ]
         .filter(Boolean)

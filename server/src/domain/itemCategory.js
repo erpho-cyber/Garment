@@ -12,8 +12,7 @@
  *
  * Tolerance is not agreed per dropdown value. Nobody has ever negotiated a
  * separate receipt tolerance for zippers as against buttons. It is agreed per
- * COMMERCIAL CATEGORY, and there are exactly three: fabric, accessories,
- * packaging.
+ * COMMERCIAL CATEGORY: fabric, accessories, packaging and stationery.
  *
  * So the open list stays open, an enum-backed `category` sits beside it, and
  * this file is the single place one becomes the other. Every writer calls
@@ -42,8 +41,11 @@
 
 import { ApiError } from '../utils/ApiError.js';
 
-/** The three commercial categories, and the enum values behind them. */
+/** The commercial categories, and the enum values behind them. */
 export const ITEM_CATEGORIES = ['FABRIC', 'ACCESSORIES', 'PACKAGING', 'STATIONERY'];
+
+/** The L_ItemCategory value for office stationery - pens, registers, paper. */
+export const STATIONERY_ITEM = 'Stationery';
 
 /**
  * L_ItemCategory value -> commercial category.
@@ -68,9 +70,11 @@ const MAPPING = {
   'packaging material': 'PACKAGING',
   packaging: 'PACKAGING',
 
-  // Office supplies. Which pen or register it is lives in the PO's
-  // sub-category, from the StationeryItem list.
+  // Office consumables. Bought in bulk for the office, never against a style,
+  // so they get their own category rather than borrowing a material's
+  // tolerance.
   stationery: 'STATIONERY',
+  stationary: 'STATIONERY',
 };
 
 /** Human-readable labels, so screens do not each invent their own wording. */
@@ -132,6 +136,20 @@ export function mappingByCategory() {
     grouped[category].push(value);
   }
   return grouped;
+}
+
+/** Whether an L_ItemCategory value is office stationery. */
+export function isStationery(itemCategory) {
+  return tryCategoryOf(itemCategory) === 'STATIONERY';
+}
+
+/**
+ * The master list a line's `subCategory` is chosen from. Fabric (and anything
+ * else) names a weight from L_FabricSubCat; stationery names the article
+ * itself - Pen, Register - from L_StationeryItem.
+ */
+export function subCategoryListFor(itemCategory) {
+  return isStationery(itemCategory) ? 'StationeryItem' : 'FabricSubCat';
 }
 
 /**

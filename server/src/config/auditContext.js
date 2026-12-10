@@ -131,4 +131,44 @@ export function bufferAuditEntry(entry) {
 /** Whether a transaction buffer is currently open. */
 export const inAuditBuffer = () => buffer.getStore() !== undefined;
 
+// ---------------------------------------------------------------------------
+//  AFTER-COMMIT HOOKS
+//
+//  The same shape as the audit buffer, for side effects that must not happen
+//  unless the transaction that caused them commits - a notification that an
+//  order was approved, when the approval then rolled back, is a lie told to
+//  somebody's phone. Work queued inside a transaction runs once the OUTERMOST
+//  transaction commits; queued outside any transaction it runs on the next
+//  tick. A rolled-back transaction drops its queue.
+// ---------------------------------------------------------------------------
+
+const commitHooks = new AsyncLocalStorage();
+
+export function withCommitHooks(fn) {
+  const existing = commitHooks.getStore();
+  if (existing) return { nested: true, queue: existing, run: fn() };
+  const queue = [];
+  return { nested: false, queue, run: commitHooks.run(queue, fn) };
+}
+
+function runSafely(cb) {
+  Promise.resolve()
+    .then(cb)
+    .catch((err) => process.stderr.write(`[after-commit] ${err?.stack ?? err}
+`));
+}
+
+export function afterCommit(cb) {
+  const queue = commitHooks.getStore();
+  if (queue) {
+    queue.push(cb);
+    return;
+  }
+  setTimeout(() => runSafely(cb), 0);
+}
+
+export function runCommitHooks(queue) {
+  for (const cb of queue.splice(0)) runSafely(cb);
+}
+
 export default auditContext;

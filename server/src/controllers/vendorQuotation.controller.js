@@ -76,3 +76,21 @@ export const previewAmount = asyncHandler(async (req, res) =>
 export const compareForOrder = asyncHandler(async (req, res) =>
   ok(res, await service.compareForOrder(req.params.orderId)),
 );
+
+// --- Multi-line documents -----------------------------------------------------
+
+export const createDocument = asyncHandler(async (req, res) =>
+  ok(res, await service.createDocument(req.body, actor(req)), 201),
+);
+
+export const getDocument = asyncHandler(async (req, res) =>
+  ok(res, await service.getDocument(req.params.id)),
+);
+
+export const approveDocument = asyncHandler(async (req, res) =>
+  ok(res, await service.approveDocument(req.params.id, req.body, approver(req))),
+);
+
+export const rejectDocument = asyncHandler(async (req, res) =>
+  ok(res, await service.rejectDocument(req.params.id, req.body, approver(req))),
+);

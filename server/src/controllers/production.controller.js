@@ -35,12 +35,13 @@ export const listFabricIssues = asyncHandler(async (req, res) => {
     defaultSort: 'issueDate',
     defaultDir: 'desc',
   });
-  const { purpose, status, orderId, styleId, rollId, vendorId, employeeId, dateFrom, dateTo } =
+  const { purpose, status, orderId, styleId, rollId, vendorId, employeeId, dateFrom, dateTo, batchNo } =
     req.query;
   return okListWithTotals(
     res,
     await fabricIssue.list({
       ...q,
+      batchNo,
       purpose,
       status,
       orderId,
@@ -61,6 +62,11 @@ export const getFabricIssue = asyncHandler(async (req, res) =>
 /** Issue and stock ledger OUT, in one transaction. 201, because it posted. */
 export const createFabricIssue = asyncHandler(async (req, res) =>
   ok(res, await fabricIssue.create(req.body, who(req)), 201),
+);
+
+/** Several rolls, one transaction, one batch number. 201, because it posted. */
+export const createFabricIssueBatch = asyncHandler(async (req, res) =>
+  ok(res, await fabricIssue.createBatch(req.body, who(req)), 201),
 );
 
 export const updateFabricIssue = asyncHandler(async (req, res) =>
@@ -525,6 +531,11 @@ export const listCuttingChallans = asyncHandler(async (req, res) => {
 export const getCuttingChallan = asyncHandler(async (req, res) =>
   // F-10: see utils/approvability.js
   ok(res, withApprovability('CUTTING_CHALLAN', await cuttingChallan.getById(req.params.id), req.auth)),
+);
+
+/** The printable cutting challan - the sheet the store draws materials against. */
+export const printCuttingChallan = asyncHandler(async (req, res) =>
+  ok(res, await cuttingChallan.printView(req.params.id)),
 );
 
 export const createCuttingChallan = asyncHandler(async (req, res) =>

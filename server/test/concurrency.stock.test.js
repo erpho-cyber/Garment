@@ -80,7 +80,10 @@ const made = { items: [], rolls: [] };
 
 after(async () => {
   if (live) {
-    // Ledger first: stock_ledger.item_id is ON DELETE RESTRICT, deliberately.
+    // FIFO layers and their consumptions first - both point at ledger rows -
+    // then the ledger: stock_ledger.item_id is ON DELETE RESTRICT, deliberately.
+    await prisma.stockLayerConsumption.deleteMany({ where: { layer: { itemId: { in: made.items } } } });
+    await prisma.stockCostLayer.deleteMany({ where: { itemId: { in: made.items } } });
     await prisma.stockLedger.deleteMany({ where: { itemId: { in: made.items } } });
     await prisma.stockBalance.deleteMany({ where: { itemId: { in: made.items } } });
     await prisma.fabricRoll.deleteMany({ where: { id: { in: made.rolls } } });

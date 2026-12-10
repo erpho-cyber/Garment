@@ -7,25 +7,30 @@
  * code owns it, and that code runs on the server.
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   orders as ordersApi,
   quotations as quotationsApi,
+  styles as stylesApi,
   vendors as vendorsApi,
 } from '../../services/erp.js';
 import {
   Alert,
+  CollapsibleField,
   Field,
   MasterSelect,
   RecordSelect,
   Spinner,
   TextArea,
   TextInput,
+  StationerySelect,
 } from '../../components/ui.jsx';
 import { loadFailed } from '../../services/loadFailures.js';
 import { focusFirstError } from '../../components/form.jsx';
+import { fmtOrderStyle, fmtVendor, todayInput } from '../../utils/format.js';
 
-const today = () => new Date().toISOString().slice(0, 10);
+// Kolkata's calendar date, not UTC's - before 05:30 IST those differ by a day.
+const today = todayInput;
 const asDateInput = (v) => (v ? String(v).slice(0, 10) : '');
 
 export default function QuotationForm({ quotation, onSaved, onCancel }) {
@@ -39,7 +44,6 @@ export default function QuotationForm({ quotation, onSaved, onCancel }) {
           item: '',
           subCategory: '',
           accessoriesItem: '',
-          accessoryType: '',
           vendorId: '',
           qty: '',
           uom: '',
@@ -53,7 +57,6 @@ export default function QuotationForm({ quotation, onSaved, onCancel }) {
           item: quotation.item ?? '',
           subCategory: quotation.subCategory ?? '',
           accessoriesItem: quotation.accessoriesItem ?? '',
-          accessoryType: quotation.accessoryType ?? '',
           vendorId: quotation.vendor?.id ?? quotation.vendorId,
           qty: String(quotation.qty ?? ''),
           uom: quotation.uom ?? '',
@@ -77,6 +80,61 @@ export default function QuotationForm({ quotation, onSaved, onCancel }) {
     vendorsApi.options().then(setVendorOptions).catch(loadFailed(setVendorOptions, 'vendors'));
     ordersApi.options().then(setOrderOptions).catch(loadFailed(setOrderOptions, 'orders'));
   }, []);
+
+  /*
+   * THE ORDER NARROWS WHAT CAN BE QUOTED.
+   *
+   * With an order chosen, the item dropdowns offer only what its styles' BOMs
+   * call for - the same explosion Planning and the PO ceiling read, so fabric
+   * held on the Style Master header counts even without a fabric BOM row.
+   * `null` means no narrowing: no order, or its BOM could not be read.
+   */
+  const [bomLines, setBomLines] = useState(null);
+  useEffect(() => {
+    const order = orderOptions?.find((o) => o.id === form.orderId);
+    if (!order) {
+      setBomLines(null);
+      return;
+    }
+    const styleIds = [
+      ...new Set([order.style?.id, ...(order.lines ?? []).map((l) => l.styleId)].filter(Boolean)),
+    ];
+    let cancelled = false;
+    Promise.all(styleIds.map((id) => stylesApi.requirement(id, 1)))
+      .then((rs) => {
+        if (!cancelled) setBomLines(rs.flatMap((r) => r.lines ?? []));
+      })
+      .catch(() => {
+        if (!cancelled) setBomLines(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [form.orderId, orderOptions]);
+
+  /** A MasterSelect filter keeping only the values the BOM uses, or none. */
+  const bomFilter = (field, where = () => true) => {
+    if (!bomLines?.length) return undefined;
+    const allowed = new Set(bomLines.filter(where).map((l) => l[field]).filter(Boolean));
+    return allowed.size ? (v) => allowed.has(v.value) : undefined;
+  };
+  const itemFilter = bomFilter('itemCategory');
+  const subCategoryFilter = bomFilter('subCategory', (l) => l.itemCategory === form.item);
+  const accessoriesFilter = bomFilter('accessoriesItem');
+
+  /*
+   * Choosing a DIFFERENT order clears an item its BOM does not call for. Only
+   * on the user's change - a quotation opened for edit keeps what it holds.
+   */
+  const orderChanged = useRef(false);
+  useEffect(() => {
+    if (!orderChanged.current || !bomLines?.length) return;
+    orderChanged.current = false;
+    if (form.item && !bomLines.some((l) => l.itemCategory === form.item)) {
+      setForm((f) => ({ ...f, item: '', subCategory: '', accessoriesItem: '' }));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bomLines]);
 
   // Ask the SERVER for the amount. Debounced, because it fires as the buyer
   // types a quantity or a rate.
@@ -124,7 +182,6 @@ export default function QuotationForm({ quotation, onSaved, onCancel }) {
       item: form.item,
       subCategory: form.subCategory || null,
       accessoriesItem: form.accessoriesItem || null,
-      accessoryType: form.accessoryType || null,
       vendorId: form.vendorId,
       qty: String(form.qty),
       uom: form.uom,
@@ -175,22 +232,18 @@ export default function QuotationForm({ quotation, onSaved, onCancel }) {
 
         {!isNew && quotation.decided && (
           <Alert kind="warning">
-            This quotation was already {quotation.authorisationStatus.toLowerCase()} and cannot be
-            edited. Raise a fresh quotation instead.
+            Already {quotation.authorisationStatus.toLowerCase()}; it cannot be edited.
           </Alert>
         )}
 
         <div className="form-grid">
-          <div className="fieldset-title">Quotation</div>
-
-          <Field
-            label="Quotation No"
-            error={fieldErrors.quotationNo}
-            hint={isNew ? 'Left blank, the system issues one (QT-001).' : undefined}
-            htmlFor="q-no"
-          >
-            <TextInput id="q-no" value={form.quotationNo} onChange={set('quotationNo')} />
-          </Field>
+          {/* A new quotation is numbered on save (QT-001), so the box only
+              appears once there is a number to correct. */}
+          {!isNew && (
+            <Field label="Quotation No" error={fieldErrors.quotationNo} htmlFor="q-no">
+              <TextInput id="q-no" value={form.quotationNo} onChange={set('quotationNo')} />
+            </Field>
+          )}
 
           <Field label="Date" required error={fieldErrors.quotationDate} htmlFor="q-date">
             <TextInput id="q-date" type="date" value={form.quotationDate} onChange={set('quotationDate')} />
@@ -202,8 +255,8 @@ export default function QuotationForm({ quotation, onSaved, onCancel }) {
               options={vendorOptions ?? []}
               loading={vendorOptions === null}
               getValue={(v) => v.id}
-              getLabel={(v) => `${v.vendorName} (${v.vendorCode})`}
-              placeholder="Select vendor..."
+              getLabel={fmtVendor}
+              placeholder="Select vendor…"
               value={form.vendorId}
               onChange={set('vendorId')}
             />
@@ -220,39 +273,75 @@ export default function QuotationForm({ quotation, onSaved, onCancel }) {
               options={orderOptions ?? []}
               loading={orderOptions === null}
               getValue={(o) => o.id}
-              getLabel={(o) => `${o.orderNo} - ${o.style?.styleNo ?? ''}`}
+              getLabel={fmtOrderStyle}
               placeholder="No order reference"
               value={form.orderId}
-              onChange={set('orderId')}
+              onChange={(e) => {
+                orderChanged.current = true;
+                set('orderId')(e);
+              }}
             />
           </Field>
 
           <div className="fieldset-title">What is being quoted</div>
 
-          <Field label="Item" required error={fieldErrors.item} htmlFor="q-item">
+          <Field
+            label="Item"
+            required
+            error={fieldErrors.item}
+            hint={itemFilter ? "Only what this order's BOM calls for." : undefined}
+            htmlFor="q-item"
+          >
             <MasterSelect
               id="q-item"
               listCode="ItemCategory"
+              filter={itemFilter}
               currentValue={form.item}
               value={form.item}
-              onChange={set('item')}
+              // Sub Category is a fabric weight on one item and a stationery
+              // article on the other, so it does not survive a switch.
+              onChange={(e) =>
+                setForm((f) => ({
+                  ...f,
+                  item: e.target.value,
+                  subCategory:
+                    (f.item === 'Stationery') === (e.target.value === 'Stationery') ? f.subCategory : '',
+                }))
+              }
             />
           </Field>
 
-          <Field
-            label="Sub Category"
-            error={fieldErrors.subCategory}
-            hint="Fabric detail, e.g. 10 oz."
-            htmlFor="q-sub"
-          >
-            <MasterSelect
-              id="q-sub"
-              listCode="FabricSubCat"
-              currentValue={form.subCategory}
-              value={form.subCategory}
-              onChange={set('subCategory')}
-            />
-          </Field>
+          {form.item === 'Stationery' ? (
+            <Field
+              label="Stationery Item"
+              error={fieldErrors.subCategory}
+              hint="Not listed? + New adds it."
+              htmlFor="q-sub"
+            >
+              <StationerySelect
+                id="q-sub"
+                currentValue={form.subCategory}
+                value={form.subCategory}
+                onChange={set('subCategory')}
+              />
+            </Field>
+          ) : (
+            <Field
+              label="Sub Category"
+              error={fieldErrors.subCategory}
+              hint="Fabric detail, e.g. 10 oz."
+              htmlFor="q-sub"
+            >
+              <MasterSelect
+                id="q-sub"
+                listCode="FabricSubCat"
+                filter={subCategoryFilter}
+                currentValue={form.subCategory}
+                value={form.subCategory}
+                onChange={set('subCategory')}
+              />
+            </Field>
+          )}
 
           <Field
             label="Accessories Item"
@@ -263,19 +352,11 @@ export default function QuotationForm({ quotation, onSaved, onCancel }) {
             <MasterSelect
               id="q-acc"
               listCode="AccessoriesItem"
+              filter={accessoriesFilter}
               currentValue={form.accessoriesItem}
               value={form.accessoriesItem}
               onChange={set('accessoriesItem')}
             />
-          </Field>
-
-          <Field
-            label="Accessory Type"
-            error={fieldErrors.accessoryType}
-            hint="e.g. for a Button: 4-hole horn, 18L"
-            htmlFor="q-acc-type"
-          >
-            <TextInput id="q-acc-type" maxLength={120} value={form.accessoryType} onChange={set('accessoryType')} />
           </Field>
 
           <Field label="UOM" required error={fieldErrors.uom} htmlFor="q-uom">
@@ -303,12 +384,14 @@ export default function QuotationForm({ quotation, onSaved, onCancel }) {
             />
           </Field>
 
-          <Field label="Remarks" className="span-2" htmlFor="q-remarks">
-            <TextArea id="q-remarks" rows={2} value={form.remarks} onChange={set('remarks')} />
-          </Field>
+          <CollapsibleField className="span-2">
+            <Field label="Remarks" htmlFor="q-remarks">
+              <TextArea id="q-remarks" rows={2} value={form.remarks} onChange={set('remarks')} />
+            </Field>
+          </CollapsibleField>
         </div>
 
-        <AmountPanel preview={preview} loading={previewing} uom={form.uom} />
+        <AmountPanel preview={preview} loading={previewing} />
       </div>
 
       <div className="modal-footer">
@@ -316,7 +399,7 @@ export default function QuotationForm({ quotation, onSaved, onCancel }) {
           Cancel
         </button>
         <button type="submit" className="btn btn-primary" disabled={saving}>
-          {saving ? 'Saving...' : isNew ? 'Raise quotation' : 'Save changes'}
+          {saving ? 'Saving…' : isNew ? 'Raise quotation' : 'Save changes'}
         </button>
       </div>
     </form>
@@ -328,11 +411,11 @@ export default function QuotationForm({ quotation, onSaved, onCancel }) {
  * input: there is nothing for a user to type here, because there is nothing the
  * server would accept.
  */
-function AmountPanel({ preview, loading, uom }) {
+function AmountPanel({ preview, loading }) {
   if (loading && !preview) {
     return (
       <div style={{ marginTop: 16 }}>
-        <Spinner label="Calculating amount..." />
+        <Spinner label="Calculating amount…" />
       </div>
     );
   }

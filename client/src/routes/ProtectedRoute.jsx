@@ -15,7 +15,7 @@ function FullPageLoading() {
   return (
     <div className="auth-page">
       <div className="auth-card" style={{ textAlign: 'center' }}>
-        <Spinner label="Loading your session..." />
+        <Spinner label="Loading your session…" />
       </div>
     </div>
   );
@@ -23,11 +23,17 @@ function FullPageLoading() {
 
 /** Requires a signed-in user. */
 export function RequireAuth() {
-  const { isAuthenticated, isLoading } = useAuth();
+  const { isAuthenticated, isLoading, mustChangePassword } = useAuth();
   const location = useLocation();
 
   if (isLoading) return <FullPageLoading />;
   if (!isAuthenticated) return <Navigate to="/login" state={{ from: location }} replace />;
+
+  // Seeded and admin-reset accounts must set their own password before they can
+  // reach anything else. The server enforces the same rule.
+  if (mustChangePassword && location.pathname !== '/change-password') {
+    return <Navigate to="/change-password" replace />;
+  }
 
   return <Outlet />;
 }

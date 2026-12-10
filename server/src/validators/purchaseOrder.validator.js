@@ -22,11 +22,17 @@ const orderMode = z.enum(['AS_PER_STYLE', 'BULK']);
 const statusGeneral = z.enum(['PENDING', 'IN_PROGRESS', 'COMPLETED', 'ON_HOLD', 'CANCELLED']);
 
 export const poListQuery = listQuery.extend({
+  /// Only the lines of one PO document.
+  headerId: uuid.optional(),
   approvalStatus: z.enum(['PENDING', 'APPROVED', 'REJECTED']).optional(),
   status: statusGeneral.optional(),
   vendorId: uuid.optional(),
   orderId: uuid.optional(),
+  /// The line's own style, or the one it inherits from its buyer order.
+  styleId: uuid.optional(),
   quotationId: uuid.optional(),
+  /// Exact match, as on the planning lists - "what else is on this container".
+  containerNo: z.string().trim().max(40).optional(),
   item: z.string().trim().max(60).optional(),
   uom: z.string().trim().max(20).optional(),
   orderMode: orderMode.optional(),
@@ -47,12 +53,14 @@ const poBody = z.object({
 
   /// Excel: "Item" (Dropdown -> L_ItemCategory)
   item: z.string().trim().min(1, 'Item is required').max(60),
-  /// Excel: "sub - category" (Dropdown -> L_FabricSubCat), e.g. "10 oz"
+  /// Excel: "sub - category" (Dropdown -> L_FabricSubCat), e.g. "10 oz".
+  /// For Item = Stationery, the article instead (L_StationeryItem), e.g. "Pen".
   subCategory: optionalText(60),
   /// Excel: "Accessories item" - shown only when Item = Accessories
   accessoriesItem: optionalText(80),
   /// Free-text type of the accessory - "4-hole horn, 18L" for a Button.
-  accessoryType: optionalText(120),
+  /// Size as the vendor must supply it - "18L", "20 cm", "12 x 16". Free text.
+  size: optionalText(500),
 
   /// Excel: "Vender Name" (Dropdown -> Vendor Master)
   vendorId: uuid,
@@ -83,6 +91,12 @@ const poBody = z.object({
   /// Excel: "Count" (Manual -> L_Count)
   count: optionalText(20),
 
+  /// Excel: "Container No" (Manual) - the shipment this material is bought
+  /// for. FREE TEXT, deliberately not checked against a List Master, for the
+  /// reason set out in planning.service.js. On a multi-line document an
+  /// omitted line container falls back to the header's, as `orderId` does.
+  containerNo: optionalText(40),
+
   /// C1 / Process Doc s.5. BULK exempts the quantity from the style ceiling,
   /// so it is an explicit choice rather than a default.
   ///
@@ -104,10 +118,40 @@ const poBody = z.object({
 
 export const createPoSchema = poBody;
 
+/**
+ * MULTI-LINE: one PO, many items, one vendor. The header carries the vendor,
+ * date, number and delivery terms; every line is what a single PO always was
+ * and is judged by the same ceilings.
+ */
+const poLine = poBody.omit({ poId: true, poDate: true, vendorId: true, address: true });
+
+export const createPoDocumentSchema = z.object({
+  poNo: optionalText(40),
+  poDate: isoDate.optional(),
+  vendorId: uuid,
+  address: optionalText(2000),
+  /// The buyer order most lines are for. A line may name its own.
+  orderId: uuid.nullish(),
+  /// The container most lines are for. A line may name its own.
+  containerNo: optionalText(40),
+  deliveryDate: isoDate.nullish(),
+  paymentTerms: optionalText(150),
+  headerRemarks: optionalText(2000),
+  lines: z.array(poLine).min(1, 'Add at least one item').max(100),
+});
+
 /** Every field optional on edit; the service decides what may actually move. */
 export const updatePoSchema = poBody.partial();
 
 // --- The decision ----------------------------------------------------------
+
+export const closePoSchema = z.object({
+  reason: z.string().trim().min(3, 'Say why the rest is not coming').max(2000),
+});
+
+export const documentAddressSchema = z.object({
+  address: z.string().trim().min(3, 'Enter the delivery address').max(2000),
+});
 
 export const approvePoSchema = z.object({
   remarks: optionalText(2000),
@@ -133,6 +177,11 @@ export const setPoStatusSchema = z.object({
  * the excess ceiling and the style ceiling. The browser asks rather than
  * calculating, so the figures on screen are the figures that will be stored.
  */
+/** A new stationery article, added to L_StationeryItem from the PO screen. */
+export const stationeryItemSchema = z.object({
+  value: z.string().trim().min(1, 'Stationery item is required').max(60),
+});
+
 export const previewPoSchema = z.object({
   item: z.string().trim().min(1, 'Item is required').max(60),
   subCategory: optionalText(60),

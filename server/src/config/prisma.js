@@ -43,7 +43,15 @@
 
 import { PrismaClient, Prisma } from '@prisma/client';
 import { env } from './env.js';
-import { currentActor, withAuditBuffer, bufferAuditEntry } from './auditContext.js';
+import {
+  afterCommit,
+  bufferAuditEntry,
+  currentActor,
+  runCommitHooks,
+  withAuditBuffer,
+  withCommitHooks,
+} from './auditContext.js';
+import { emitApprovalRecorded } from './events.js';
 import { isAudited } from './auditedTables.js';
 import { snapshot } from './auditSnapshot.js';
 
@@ -192,16 +200,45 @@ const recording = base.$extends({
  * interactive form (a callback). Neither changes shape - this only decides when
  * the trail is written.
  */
-export const prisma = recording.$extends({
+/*
+ * EVERY APPROVAL-TRAIL ENTRY IS AN EVENT.
+ *
+ * approval_history is the one table every workflow move in this system
+ * writes to - through approvalEngine.record() and through the four services
+ * that keep their own trail. Listening HERE, rather than in each of them,
+ * means a new document type is covered the day it starts writing a trail.
+ * The event is released only after the transaction commits (afterCommit).
+ */
+const notifying = recording.$extends({
+  name: 'approval-events',
+  query: {
+    approvalHistory: {
+      async create({ args, query }) {
+        const row = await query(args);
+        afterCommit(() => emitApprovalRecorded(row));
+        return row;
+      },
+    },
+  },
+});
+
+export const prisma = notifying.$extends({
   name: 'audit-commit-gate',
   client: {
     async $transaction(...txArgs) {
-      const { nested, entries, run } = withAuditBuffer(() =>
-        recording.$transaction(...txArgs),
-      );
-      const result = await run;
-      // A nested call leaves the flush to the outermost transaction.
-      if (!nested) await flush(entries);
+      const hooks = withCommitHooks(async () => {
+        const { nested, entries, run } = withAuditBuffer(() =>
+          notifying.$transaction(...txArgs),
+        );
+        const result = await run;
+        // A nested call leaves the flush to the outermost transaction.
+        if (!nested) await flush(entries);
+        return result;
+      });
+      const result = await hooks.run;
+      // Only the outermost transaction releases the side effects, and only
+      // once it has committed - a throw above skips this line entirely.
+      if (!hooks.nested) runCommitHooks(hooks.queue);
       return result;
     },
   },

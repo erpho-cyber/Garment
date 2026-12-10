@@ -22,11 +22,12 @@ const grnPurpose = z.enum([
   'PRINTING',
   'JOB_WORK_RETURN',
   'ACCESSORIES',
-  'STATIONERY',
 ]);
 const statusGeneral = z.enum(['PENDING', 'IN_PROGRESS', 'COMPLETED', 'ON_HOLD', 'CANCELLED']);
 
 export const grnListQuery = listQuery.extend({
+  /// Only the lines of one receipt document.
+  headerId: uuid.optional(),
   purchaseOrderId: uuid.optional(),
   vendorId: uuid.optional(),
   gatePassId: uuid.optional(),
@@ -49,7 +50,7 @@ export const grnListQuery = listQuery.extend({
  * own length. The service refuses a list whose quantities do not add up to the
  * receiving quantity: stock that no roll accounts for is stock nobody can find.
  */
-const rollLine = z.object({
+export const rollLine = z.object({
   /// Left blank, the server issues FAB-nnn from the roll sequence.
   rollNo: optionalText(40),
   qty: decimal('Roll quantity', { min: 0, allowZero: false }),
@@ -57,6 +58,10 @@ const rollLine = z.object({
   width: decimal('Width', { min: 0, allowZero: false }).nullish(),
   construction: optionalText(20),
   fabricName: optionalText(120),
+  /// Shade band and dye lot, from the mill's packing list. Optional - see
+  /// FabricRoll.shade for why an ungraded roll stays honestly blank.
+  shade: optionalText(20),
+  dyeLot: optionalText(40),
   remarks: optionalText(500),
 });
 
@@ -70,13 +75,17 @@ export const createGrnSchema = z.object({
   billNo: requiredText(60, 'Bill number')
     .transform((v) => v.toUpperCase().trim())
     .refine((v) => /^[A-Z0-9\-/.]+$/.test(v), 'Bill number can only contain letters, numbers, and -/.'),
+  /// The vendor's tax invoice number, when it differs from the bill no.
+  invoiceNo: optionalText(60)
+    .transform((v) => (v ? v.toUpperCase().trim() : v))
+    .refine((v) => !v || /^[A-Z0-9\-/.]+$/.test(v), 'Invoice number can only contain letters, numbers, and -/.'),
   /// Excel: "Date" (Auto) - defaults to today.
   /// Cannot be a future date
   grnDate: isoDate
     .optional()
     .refine((date) => !date || new Date(date) <= new Date(), 'GRN date cannot be in the future'),
   /// Excel: "purpose" (Dropdown -> L_GRNPurpose)
-  purpose: grnPurpose,
+  purpose: grnPurpose.optional(),
   /// Excel: "Receiving Qty" (Manual)
   /// Must be > 0, reasonable upper limit
   receivingQty: decimal('Receiving quantity', { min: 0, allowZero: false })
@@ -116,6 +125,39 @@ export const createGrnSchema = z.object({
 }).strict();
 
 /**
+ * MULTI-LINE: one delivery against one vendor bill, receiving several PO
+ * lines. The bill, date, location and gate pass are the document's; each
+ * line is what a single GRN always was.
+ */
+const grnLine = createGrnSchema
+  .omit({ grnNo: true, billNo: true, invoiceNo: true, grnDate: true, location: true, gatePassId: true })
+  .extend({ purpose: grnPurpose.optional() });
+
+export const createGrnDocumentSchema = z
+  .object({
+    grnNo: optionalText(40),
+    billNo: requiredText(60, 'Bill number')
+      .transform((v) => v.toUpperCase().trim())
+      .refine((v) => /^[A-Z0-9\-/.]+$/.test(v), 'Bill number can only contain letters, numbers, and -/.'),
+    billDate: isoDate.nullish(),
+    /// The vendor's tax invoice number, when it differs from the bill no.
+    invoiceNo: optionalText(60)
+      .transform((v) => (v ? v.toUpperCase().trim() : v))
+      .refine((v) => !v || /^[A-Z0-9\-/.]+$/.test(v), 'Invoice number can only contain letters, numbers, and -/.'),
+    grnDate: isoDate
+      .optional()
+      .refine((date) => !date || new Date(date) <= new Date(), 'GRN date cannot be in the future'),
+    /// The purpose for every line that does not state its own.
+    purpose: grnPurpose.optional(),
+    gstRatePct: optionalText(20),
+    location: optionalText(80),
+    gatePassId: uuid.nullish(),
+    acknowledgeToleranceBreach: z.boolean().optional(),
+    headerRemarks: optionalText(2000),
+    lines: z.array(grnLine).min(1, 'Add at least one line').max(50),
+  });
+
+/**
  * Editing a receipt.
  *
  * Quantities, rates, the PO and the rolls are all absent. They are in the stock
@@ -124,6 +166,9 @@ export const createGrnSchema = z.object({
  */
 export const updateGrnSchema = z.object({
   billNo: z.string().trim().min(1).max(60).optional(),
+  invoiceNo: optionalText(60)
+    .transform((v) => (v ? v.toUpperCase().trim() : v))
+    .refine((v) => !v || /^[A-Z0-9\-/.]+$/.test(v), 'Invoice number can only contain letters, numbers, and -/.'),
   grnDate: isoDate.optional(),
   purpose: grnPurpose.optional(),
   hsnCode: optionalText(20),
@@ -174,6 +219,27 @@ export const itemListQuery = listQuery.extend({
  * table, and every receipt and every ledger row already points at them. An item
  * that needs different ones is a different item.
  */
+/**
+ * A stock item set up ahead of its first receipt - the Item Master.
+ *
+ * The identity columns are the same ones a purchase order carries, so the GRN
+ * against that PO finds this item rather than creating a second one. Empty
+ * means "not applicable" (an accessory has no GSM), never "unknown".
+ */
+export const createItemSchema = z.object({
+  itemCategory: requiredText(60, 'Item category'),
+  subCategory: optionalText(60),
+  accessoriesItem: optionalText(80),
+  colorCode: optionalText(60),
+  gsm: optionalText(20),
+  count: optionalText(20),
+  content: optionalText(80),
+  uom: requiredText(20, 'UOM'),
+  description: optionalText(200),
+  hsnCode: optionalText(20),
+  reorderLevel: decimal('Reorder level', { min: 0 }).optional(),
+});
+
 export const updateItemSchema = z.object({
   description: z.string().trim().min(1).max(200).optional(),
   reorderLevel: decimal('Reorder level', { min: 0 }).optional(),
@@ -221,6 +287,8 @@ export const rollListQuery = listQuery.extend({
   grnId: uuid.optional(),
   itemId: uuid.optional(),
   colorCode: z.string().trim().max(60).optional(),
+  shade: z.string().trim().max(20).optional(),
+  dyeLot: z.string().trim().max(40).optional(),
   inStockOnly: z
     .enum(['true', 'false'])
     .optional()
@@ -229,6 +297,38 @@ export const rollListQuery = listQuery.extend({
     .enum(['true', 'false'])
     .optional()
     .transform((v) => (v === undefined ? undefined : v === 'true')),
+  inspectionStatus: z.enum(['PENDING', 'PASSED', 'FAILED']).optional(),
+});
+
+/**
+ * Inward inspection of one roll. Only the result is required; each
+ * measurement is optional, because an inspector who did not measure has
+ * nothing to put there.
+ */
+export const inspectRollSchema = z.object({
+  status: z.enum(['PASSED', 'FAILED']),
+  inspectedQty: decimal('Measured length', { allowZero: false }).nullable().optional(),
+  inspectedWidth: decimal('Measured width', { allowZero: false }).nullable().optional(),
+  inspectedGsm: decimal('Measured GSM', { allowZero: false }).nullable().optional(),
+  defectQty: decimal('Faulty length').nullable().optional(),
+  remarks: optionalText(1000),
+});
+
+/** One result over several rolls - no measurements, which are per roll. */
+export const inspectRollBatchSchema = z.object({
+  rollIds: z.array(uuid).min(1).max(200),
+  status: z.enum(['PASSED', 'FAILED']),
+  remarks: optionalText(1000),
+});
+
+/**
+ * Grading a roll's shade and dye lot. Empty clears. `remarks` says how it was
+ * judged - "light box, against buyer's standard".
+ */
+export const markRollShadeSchema = z.object({
+  shade: optionalText(20),
+  dyeLot: optionalText(40),
+  remarks: optionalText(500),
 });
 
 /** Moving a roll between store locations. The stock does not move, the shelf does. */
@@ -272,4 +372,81 @@ export const itemOptionsQuery = z.object({
     .enum(['true', 'false'])
     .optional()
     .transform((v) => v === 'true'),
+});
+
+/**
+ * OPENING STOCK - what was already on the rack when this system started.
+ *
+ * The office sheet carries three columns, so only three are required here:
+ * the fabric type (which is the sub-category a purchase order uses, 10OZ or
+ * 12OZ), the colour, and the quantity. Everything else has a default, because
+ * a required field somebody has to invent a value for is a field that gets a
+ * made-up value.
+ *
+ * `rate` is optional and defaults to zero. That is deliberate - see the note
+ * in openingStock.service.js: stock carried at no value is honest, and a rate
+ * invented to fill the box becomes the FIFO cost of the first issue.
+ */
+const openingStockRow = z.object({
+  /// The fabric weight - 10OZ, 12OZ. Named either way, as the sheet does.
+  subCategory: z.string().trim().min(1, 'Fabric type is required').max(60).optional(),
+  fabricType: z.string().trim().max(60).optional(),
+  colorCode: z.string().trim().max(60).optional(),
+  color: z.string().trim().max(60).optional(),
+  qty: decimal('Quantity', { min: 0, allowZero: false }),
+
+  /**
+   * ACCESSORIES. The same two columns a purchase order names a trim by, and
+   * deliberately the same field names: an item loaded here has to be THE SAME
+   * item a later PO for that trim resolves to, and identity is built from
+   * these. Which of these and `subCategory` are required depends on the
+   * category - see `normaliseRow()` in openingStock.service.js.
+   */
+  accessoriesItem: z.string().trim().max(80).optional(),
+  /// Free text, exactly as on a PO line - "4-hole horn, 18L" for a Button.
+
+  itemCategory: z.string().trim().max(60).optional(),
+  gsm: z.string().trim().max(20).optional(),
+  content: z.string().trim().max(80).optional(),
+  count: z.string().trim().max(20).optional(),
+  width: decimal('Width', { min: 0 }).nullish(),
+  uom: z.string().trim().max(20).optional(),
+  rate: decimal('Rate', { min: 0 }).nullish(),
+  /// Left blank the roll is numbered from the FAB- series, as a receipt is.
+  rollNo: z.string().trim().max(40).optional(),
+  location: z.string().trim().max(80).optional(),
+  remarks: z.string().trim().max(2000).optional(),
+});
+
+export const openingStockSchema = z.object({
+  rows: z
+    .array(openingStockRow)
+    .min(1, 'Add at least one row')
+    .max(500, 'More than 500 rows at once - split the file'),
+});
+
+export const reverseOpeningBalanceSchema = z.object({
+  reason: z.string().trim().min(1, 'A reason is required').max(500),
+});
+
+export const reverseOpeningBalanceBatchSchema = z.object({
+  rollIds: z
+    .array(z.string().uuid())
+    .min(1, 'Choose at least one roll')
+    .max(200, 'More than 200 at once - do it in smaller batches'),
+  reason: z.string().trim().min(1, 'A reason is required').max(500),
+});
+
+/**
+ * The same, for stock held in BULK - a trim, not a roll.
+ *
+ * Keyed on the opening balance's own LEDGER ENTRY, because a button has no
+ * roll to name. See `reverseEntry()` in openingStock.service.js.
+ */
+export const reverseOpeningEntryBatchSchema = z.object({
+  ledgerIds: z
+    .array(z.string().uuid())
+    .min(1, 'Choose at least one entry')
+    .max(200, 'More than 200 at once - do it in smaller batches'),
+  reason: z.string().trim().min(1, 'A reason is required').max(500),
 });

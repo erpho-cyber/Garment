@@ -55,6 +55,7 @@ import {
   SortableTh,
   Spinner,
   TextInput,
+  ClearFilters,
 } from '../../components/ui.jsx';
 import TableWrap from '../../components/TableWrap.jsx';
 
@@ -67,7 +68,15 @@ const createSchema = z.object({
     .max(60)
     .regex(/^[A-Z0-9_]+$/, 'Only capital letters, numbers and underscore'),
   name: z.string().trim().min(1, 'Role name is required').max(120),
-  description: z.string().trim().max(500).optional().transform((v) => (v ? v : null)),
+  // 255, because that is the column - `Role.description` is VarChar(255) and
+  // the server schema says 255 too. A looser rule here only buys a round trip
+  // and a server error on a field the form had just accepted.
+  description: z
+    .string()
+    .trim()
+    .max(255, 'Description is too long')
+    .optional()
+    .transform((v) => (v ? v : null)),
 });
 
 /** A system role's code is fixed, so the edit form does not offer it. */
@@ -196,7 +205,7 @@ export default function Roles() {
 
   function PermissionGrid() {
     if (catalogueError) return <Alert kind="error">{catalogueError}</Alert>;
-    if (catalogue.length === 0) return <Spinner label="Loading permissions..." />;
+    if (catalogue.length === 0) return <Spinner label="Loading permissions…" />;
 
     return (
       <div className="perm-grid">
@@ -272,12 +281,13 @@ export default function Roles() {
               <TextInput
                 id="r-search"
                 type="search"
-                placeholder="Search code, name or description..."
+                placeholder="Search code, name or description…"
                 value={list.search}
                 onChange={(e) => list.setSearch(e.target.value)}
               />
             </Field>
           </div>
+          <ClearFilters list={list} />
         </div>
 
         <TableWrap>
@@ -296,7 +306,7 @@ export default function Roles() {
               {list.loading && (
                 <tr>
                   <td colSpan={6} className="loading-row">
-                    <Spinner label="Loading roles..." />
+                    <Spinner label="Loading roles…" />
                   </td>
                 </tr>
               )}
@@ -380,7 +390,7 @@ export default function Roles() {
             <div className="modal-footer">
               <button type="button" className="btn" onClick={() => setEditing(null)}>Cancel</button>
               <button type="submit" className="btn btn-primary" disabled={formState.isSubmitting}>
-                {formState.isSubmitting ? 'Saving...' : 'Save'}
+                {formState.isSubmitting ? 'Saving…' : 'Save'}
               </button>
             </div>
           </form>
@@ -402,7 +412,7 @@ export default function Roles() {
             <span className="faint grow">{selected.length} of {totalPermissions} selected</span>
             <button type="button" className="btn" onClick={() => setManaging(null)}>Cancel</button>
             <button type="button" className="btn btn-primary" onClick={savePermissions} disabled={busy}>
-              {busy ? 'Saving...' : 'Save permissions'}
+              {busy ? 'Saving…' : 'Save permissions'}
             </button>
           </div>
         </Modal>

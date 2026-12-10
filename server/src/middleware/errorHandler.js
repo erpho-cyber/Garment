@@ -119,6 +119,18 @@ const CHECK_MESSAGES = {
   buyer_orders_excess_approved_within_requested:
     'More excess cannot be granted than was asked for.',
   plannings_qty_positive: 'The planned quantity must be greater than zero.',
+  // Zero is allowed on both of these and means "sampling has not decided it
+  // yet" - see the C9 note in migrations/20260924000000_style_utilisation_zero_allowed.
+  // A violation is therefore a NEGATIVE figure, and says so.
+  styles_avg_utilization_non_negative:
+    'The average fabric utilisation cannot be negative. Leave it at 0 if sampling has not '
+    + 'decided it yet - the style saves, and the purchase order and cutting challan will ask '
+    + 'for the figure when they need it.',
+  style_bom_lines_utilisation_non_negative:
+    'A BOM line\'s utilisation per piece cannot be negative. Leave it at 0 if it is not '
+    + 'decided yet.',
+  style_bom_lines_wastage_range:
+    'Wastage must be a fraction between 0 and 1 - enter 0.05 for 5%, not 5.',
   stock_balances_qty_non_negative:
     'This movement would take the stock balance below zero.',
   fabric_rolls_balance_non_negative:

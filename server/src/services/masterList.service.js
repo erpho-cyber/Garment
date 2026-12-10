@@ -12,7 +12,6 @@ import { ApiError } from '../utils/ApiError.js';
 import { searchFilter } from '../utils/http.js';
 
 export const SORTABLE = ['code', 'name', 'createdAt'];
-export const VALUE_SORTABLE = ['value', 'sortOrder', 'createdAt'];
 
 function projectList(row) {
   return {
@@ -222,9 +221,35 @@ export async function removeList(id, actorId) {
 
 // --- Values ----------------------------------------------------------------
 
+/** Case and repeated whitespace should not create a second dropdown choice. */
+function comparableListValue(listCode, value) {
+  const text = String(value ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ');
+  const key = text.toLocaleLowerCase();
+  // A known duplicate in the historical ColorCode list. Keep this mapping
+  // local to dropdown maintenance too, so it cannot be reintroduced later.
+  if (listCode === 'ColorCode' && key === 'mid night blue') return 'midnight blue';
+  return key;
+}
+
+async function findEquivalentValue(listId, listCode, value, excludeId = null) {
+  const rows = await prisma.masterListValue.findMany({
+    where: { listId, ...(excludeId ? { id: { not: excludeId } } : {}) },
+    select: { id: true, value: true, deletedAt: true, isActive: true },
+  });
+  return rows.find((row) => comparableListValue(listCode, row.value) === comparableListValue(listCode, value));
+}
+
 export async function addValue(listId, input, actorId) {
   const list = await prisma.masterList.findFirst({ where: { id: listId, deletedAt: null } });
   if (!list) throw ApiError.notFound('Master list');
+
+  const equivalent = await findEquivalentValue(listId, list.code, input.value);
+  if (equivalent && equivalent.value !== input.value) {
+    throw ApiError.conflict(
+      `A matching value already exists: "${equivalent.value}". Use that spelling to keep records together.`,
+      { field: 'value', existingValue: equivalent.value },
+    );
+  }
 
   const existing = await prisma.masterListValue.findFirst({
     where: { listId, value: input.value },
@@ -272,6 +297,18 @@ export async function addValue(listId, input, actorId) {
 export async function updateValue(valueId, input, actorId) {
   const value = await prisma.masterListValue.findFirst({ where: { id: valueId, deletedAt: null } });
   if (!value) throw ApiError.notFound('List value');
+
+  if (input.value !== undefined && input.value !== value.value) {
+    const equivalent = await findEquivalentValue(value.listId, (await prisma.masterList.findFirst({
+      where: { id: value.listId }, select: { code: true },
+    }))?.code, input.value, valueId);
+    if (equivalent) {
+      throw ApiError.conflict(
+        `A matching value already exists: "${equivalent.value}". Use that spelling to keep records together.`,
+        { field: 'value', existingValue: equivalent.value },
+      );
+    }
+  }
 
   if (input.value && input.value !== value.value) {
     const clash = await prisma.masterListValue.findFirst({
@@ -355,11 +392,34 @@ const VALUES_IN_ERROR = 30;
  *  anything reading this error programmatically is unaffected.
  * ---------------------------------------------------------------------------
  */
-export async function assertValueInList(listCode, value, { field = 'value', required = false } = {}) {
+export async function assertValueInList(
+  listCode,
+  value,
+  { field = 'value', required = false, allow = null } = {},
+) {
   if (value === null || value === undefined || value === '') {
     if (required) throw ApiError.badRequest(`${field} is required`);
     return;
   }
+
+  /*
+   * GRANDFATHERING: a value the ROW ALREADY HOLDS.
+   *
+   * A list value can be withdrawn - L_ItemCategory lost Handle, Zipper, Label,
+   * Button and Thread when trim became "Accessories plus an item". Rows saved
+   * before that still carry the old word, and the screens still render it on
+   * purpose (see the note in pages/masters/Styles.jsx).
+   *
+   * Without this, those rows became read-only by accident: a document that
+   * revalidates its whole child collection on save - as the Style BOM does,
+   * because it is replaced wholesale - would refuse a row the user never
+   * touched, naming a value the screen itself had just shown them.
+   *
+   * `allow` is never a caller's guess at what ought to be permitted. It is the
+   * set of values read back from the stored row, so a withdrawn value can be
+   * KEPT but never newly CHOSEN.
+   */
+  if (allow && (allow instanceof Set ? allow.has(value) : allow.includes(value))) return;
   const hit = await prisma.masterListValue.findFirst({
     where: {
       value,
@@ -409,3 +469,4 @@ export async function assertValueInList(listCode, value, { field = 'value', requ
     { field, list: listCode, listName, validValues: shown },
   );
 }
+

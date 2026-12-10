@@ -1,4 +1,5 @@
 import * as service from '../services/inventory.service.js';
+import * as openingStock from '../services/openingStock.service.js';
 import { asyncHandler, ok, okList, okListWithTotals, parseListQuery } from '../utils/http.js';
 
 const actor = (req) => req.auth.userId;
@@ -17,6 +18,14 @@ export const listItems = asyncHandler(async (req, res) => {
 
 export const getItem = asyncHandler(async (req, res) =>
   ok(res, await service.getItem(req.params.id)),
+);
+
+export const createItem = asyncHandler(async (req, res) =>
+  ok(res, await service.createItem(req.body, actor(req)), 201),
+);
+
+export const itemsFromBoms = asyncHandler(async (req, res) =>
+  ok(res, await service.itemsFromAllBoms(actor(req))),
 );
 
 export const updateItem = asyncHandler(async (req, res) =>
@@ -145,6 +154,103 @@ export const getRoll = asyncHandler(async (req, res) =>
   ok(res, await service.rollTraceability(req.params.id)),
 );
 
+export const markRollShade = asyncHandler(async (req, res) =>
+  ok(
+    res,
+    await service.markRollShade(req.params.id, req.body, {
+      userId: req.auth.userId,
+      fullName: req.auth.fullName ?? req.auth.username ?? null,
+    }),
+  ),
+);
+
+/** An inspection is signed by name, so the actor carries one. */
+const inspector = (req) => ({
+  userId: req.auth.userId,
+  fullName: req.auth.fullName ?? req.auth.username ?? null,
+});
+
+export const inspectRoll = asyncHandler(async (req, res) =>
+  ok(res, await service.inspectRoll(req.params.id, req.body, inspector(req))),
+);
+
+export const inspectRollBatch = asyncHandler(async (req, res) =>
+  ok(res, await service.inspectRollBatch(req.body, inspector(req))),
+);
+
 export const relocateRoll = asyncHandler(async (req, res) =>
   ok(res, await service.relocateRoll(req.params.id, req.body, actor(req))),
+);
+
+// ---------------------------------------------------------------------------
+//  Opening stock
+// ---------------------------------------------------------------------------
+
+/** Whether any opening stock has been loaded yet. */
+export const openingStockStatus = asyncHandler(async (req, res) =>
+  ok(res, await openingStock.status()),
+);
+
+/** What the file would do, written nowhere. */
+export const previewOpeningStock = asyncHandler(async (req, res) =>
+  ok(res, await openingStock.preview(req.body.rows)),
+);
+
+/** Posts it. One transaction for the whole file - see the service. */
+export const applyOpeningStock = asyncHandler(async (req, res) =>
+  ok(
+    res,
+    await openingStock.apply(req.body.rows, {
+      userId: req.auth.userId,
+      fullName: req.auth.fullName ?? req.auth.username ?? null,
+    }),
+    201,
+  ),
+);
+
+/** Takes one wrongly-loaded opening balance roll back out. See the service. */
+export const reverseOpeningBalance = asyncHandler(async (req, res) =>
+  ok(
+    res,
+    await openingStock.reverse(req.params.id, req.body, {
+      userId: req.auth.userId,
+      fullName: req.auth.fullName ?? req.auth.username ?? null,
+    }),
+  ),
+);
+
+/** The same, over a batch of rolls - one pass/fail per roll. See the service. */
+export const reverseOpeningBalanceBatch = asyncHandler(async (req, res) =>
+  ok(
+    res,
+    await openingStock.reverseMany(req.body.rollIds, { reason: req.body.reason }, {
+      userId: req.auth.userId,
+      fullName: req.auth.fullName ?? req.auth.username ?? null,
+    }),
+  ),
+);
+
+/**
+ * Takes one wrongly-loaded BULK opening balance back out - a trim, which has
+ * no roll and is named by its ledger entry instead. See `reverseEntry()`.
+ */
+export const reverseOpeningEntry = asyncHandler(async (req, res) =>
+  ok(
+    res,
+    await openingStock.reverseEntry(req.params.id, req.body, {
+      userId: req.auth.userId,
+      fullName: req.auth.fullName ?? req.auth.username ?? null,
+    }),
+  ),
+);
+
+/** The same, over a batch of entries - one pass/fail each. See the service. */
+export const reverseOpeningEntryBatch = asyncHandler(async (req, res) =>
+  ok(
+    res,
+    await openingStock.reverseManyEntries(req.body.ledgerIds, { reason: req.body.reason }, {
+      userId: req.auth.userId,
+      fullName: req.auth.fullName ?? req.auth.username ?? null,
+    }),
+  ),
 );

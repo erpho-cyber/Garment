@@ -28,6 +28,7 @@ import {
   Pagination,
   Spinner,
   TextInput,
+  ClearFilters,
 } from '../../components/ui.jsx';
 import { fmtMoney, fmtNum } from '../../utils/format.js';
 import { ExportButton } from '../../components/dataTransfer.jsx';
@@ -50,20 +51,14 @@ export default function StockSummary() {
    * the table describe whatever survived the filter. Both problems go away by
    * asking the server the question instead of asking it for everything.
    */
+  // Opens on fabric: the stock that matters day to day. Accessories, packaging
+  // and stationery are one choice away in the Category filter.
   const list = useResourceList((params) => invApi.stock(params), {
-    pageSize: 25,
-    initialFilters: { location: '', itemCategory: '' },
+    pageSize: 20,
+    initialFilters: { location: '', itemCategory: 'Fabric' },
   });
 
   const { rows, meta, loading, error, search, setSearch, filters, setFilter } = list;
-
-  /**
-   * Lines, value and the below-reorder tally, for the whole filter.
-   *
-   * The server sends them beside the page rather than in it, so they do not
-   * change when you turn the page. See okListWithTotals on the server.
-   */
-  const totals = meta?.totals;
 
   return (
     <>
@@ -81,6 +76,13 @@ export default function StockSummary() {
                 Reconcile
               </button>
             )}
+            {/* The way in to opening stock once its one-time sidebar link has
+                gone - for an item that was missed at go-live. */}
+            {can('FABRIC_ROLL.CREATE') && (
+              <button type="button" className="btn" onClick={() => navigate('/masters/opening-stock')}>
+                Opening stock
+              </button>
+            )}
           </>
         }
       />
@@ -95,7 +97,7 @@ export default function StockSummary() {
             <TextInput
               id="stock-search"
               type="search"
-              placeholder="Search item code or description..."
+              placeholder="Search item code or description…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
@@ -121,14 +123,15 @@ export default function StockSummary() {
             onChange={(e) => setFilter('itemCategory', e.target.value)}
           />
         </Field>
+        <ClearFilters list={list} />
       </div>
 
-      <TableWrap>
-        <table className="data">
+      <TableWrap className="stock-summary-wrap">
+        <table className="data stock-summary-table">
           <thead>
             <tr>
               <th>Item Code</th>
-              <th>Description</th>
+              <th>Item</th>
               <th>Category</th>
               <th>Location</th>
               <th>UOM</th>
@@ -143,7 +146,7 @@ export default function StockSummary() {
             {loading && (
               <tr>
                 <td colSpan={10} className="loading-row">
-                  <Spinner label="Loading stock..." />
+                  <Spinner label="Loading stock…" />
                 </td>
               </tr>
             )}
@@ -175,9 +178,9 @@ export default function StockSummary() {
                   <td>{r.location}</td>
                   <td>{r.uom}</td>
                   <td className="num">
-                    <strong>{fmtNum(r.qty)}</strong>
+                    <strong>{fmtNum(r.qty, { decimals: 4 })}</strong>
                   </td>
-                  <td className="num">{fmtNum(r.inProcessQty)}</td>
+                  <td className="num">{fmtNum(r.inProcessQty, { decimals: 4 })}</td>
                   <td className="num">{fmtNum(r.avgRate, { decimals: 4 })}</td>
                   <td className="num">{fmtMoney(r.value)}</td>
                   <td className="num">
@@ -260,7 +263,7 @@ function ReconcileDialog({ onClose, onDone }) {
             onClick={() => run(false)}
             disabled={busy || result?.inAgreement}
           >
-            {busy ? 'Working...' : 'Rebuild from the ledger'}
+            {busy ? 'Working…' : 'Rebuild from the ledger'}
           </button>
         </>
       }
@@ -268,12 +271,7 @@ function ReconcileDialog({ onClose, onDone }) {
       <div className="modal-body">
         <Alert kind="error">{error}</Alert>
 
-        <p style={{ marginTop: 0 }}>
-          Every balance in this system is a cache of the stock ledger. This re-derives all of them
-          from the movements and reports anything that had drifted.
-        </p>
-
-        {busy && !result && <Spinner label="Checking every balance against the ledger..." />}
+        {busy && !result && <Spinner label="Checking every balance against the ledger…" />}
 
         {result && (
           <>

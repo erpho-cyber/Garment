@@ -63,16 +63,23 @@ import { Prisma } from '@prisma/client';
 import prisma from '../config/prisma.js';
 import { ApiError } from '../utils/ApiError.js';
 import { OPTIONS_LIMIT, searchFilter } from '../utils/http.js';
+import * as masterLists from './masterList.service.js';
 import { assertValueInList } from './masterList.service.js';
 import { nextNumber, peekNumber } from './documentNumber.service.js';
 import * as engine from './approvalEngine.js';
+import { env } from '../config/env.js';
+import { documentStatus, duplicateMaterial, lineNumber } from '../domain/documentLines.js';
 // C2 / C9 - the category, the tolerance master, and the one requirement formula.
-import { categoryOfLine } from '../domain/itemCategory.js';
+import { categoryOfLine, isStationery, STATIONERY_ITEM, subCategoryListFor } from '../domain/itemCategory.js';
 import { assertRequirement, requirementFor } from '../domain/requirement.js';
 // Named `toleranceMaster`, not `tolerance`: `checkOrderCeiling()` already has a
 // local `tolerance` holding the resolved fraction, and a module alias that
 // shadowed it would be a trap for the next reader.
 import * as toleranceMaster from './tolerance.service.js';
+import { masterItemFor } from './inventory.service.js';
+
+/** The columns that say WHAT a purchase order line buys - its Item Master item. */
+const PO_ITEM_IDENTITY = ['item', 'subCategory', 'accessoriesItem', 'colorCode', 'gsm', 'count', 'uom'];
 
 export const SORTABLE = [
   'poId',
@@ -86,12 +93,13 @@ export const SORTABLE = [
   // separating it from what was ordered.
   'payableQty',
   'category',
+  'containerNo',
   'status',
   'approvalStatus',
   'createdAt',
 ];
 
-const SEARCH = ['poId', 'item', 'subCategory', 'accessoriesItem', 'accessoryType', 'hsnCode', 'remarks', 'address'];
+const SEARCH = ['poId', 'item', 'subCategory', 'accessoriesItem', 'size', 'hsnCode', 'containerNo', 'remarks', 'address'];
 
 const D = (v) => new Prisma.Decimal(v ?? 0);
 const ZERO = D(0);
@@ -129,12 +137,8 @@ export function isAccessoryLine({ item, accessoriesItem }) {
   return item === 'Accessories' || Boolean(accessoriesItem);
 }
 
-/** True when the line is office stationery; its sub-category is a StationeryItem. */
-export function isStationeryLine({ item }) {
-  return String(item ?? '').trim().toLowerCase() === 'stationery';
-}
-
 const INCLUDE = {
+  header: { select: { id: true, poNo: true, deliveryDate: true, paymentTerms: true, remarks: true, _count: { select: { lines: { where: { deletedAt: null } } } } } },
   vendor: {
     select: {
       id: true,
@@ -185,7 +189,6 @@ const INCLUDE = {
       item: true,
       subCategory: true,
       accessoriesItem: true,
-      accessoryType: true,
       uom: true,
       qty: true,
       rateQuoted: true,
@@ -200,8 +203,13 @@ const INCLUDE = {
 
 const LIST_INCLUDE = {
   vendor: { select: { id: true, vendorCode: true, vendorName: true, category: true } },
-  order: { select: { id: true, orderNo: true } },
+  order: {
+    select: { id: true, orderNo: true, style: { select: { id: true, styleNo: true } } },
+  },
+  style: { select: { id: true, styleNo: true } },
   quotation: { select: { id: true, quotationNo: true, authorisationStatus: true } },
+  // Multi-line: the document this row is one line of.
+  header: { select: { id: true, poNo: true, _count: { select: { lines: { where: { deletedAt: null } } } } } },
 };
 
 // ===========================================================================
@@ -356,7 +364,8 @@ export function checkOrderCeiling(line, mode, category, tolerances = EXCESS_CEIL
       variancePct: null,
       basis:
         'No style requirement could be computed for this line, so the BOM cannot bound ' +
-        'this quantity. Raise it as a bulk order if the quantity is deliberate.',
+        'this quantity. The order is allowed and recorded as unbounded - add the material ' +
+        'to the style BOM if it should be capped.',
     };
   }
 
@@ -414,7 +423,6 @@ export function styleRequirementFor(style, order, line, on) {
 
 const LIST_FIELDS = [
   ['item', 'ItemCategory'],
-  ['subCategory', 'FabricSubCat'],
   ['accessoriesItem', 'AccessoriesItem'],
   ['uom', 'UOM'],
   ['gsm', 'GSM'],
@@ -423,20 +431,20 @@ const LIST_FIELDS = [
   ['count', 'Count'],
 ];
 
-/**
- * On a stationery line the sub-category names WHICH stationery (Pen,
- * Register), so it is checked against StationeryItem rather than the fabric
- * weights.
- *
- * @param {object} data     the posted fields
- * @param {string} [item]   the line's item, for an edit that did not post one
- */
-async function validateDropdowns(data, item = data.item) {
-  for (const [field, defaultList] of LIST_FIELDS) {
+async function validateDropdowns(data, existing = null) {
+  for (const [field, listCode] of LIST_FIELDS) {
     if (data[field] === undefined) continue;
-    const listCode =
-      field === 'subCategory' && isStationeryLine({ item }) ? 'StationeryItem' : defaultList;
     await assertValueInList(listCode, data[field], { field });
+  }
+
+  // Sub-category follows the item: a fabric weight, or the stationery article.
+  // The value the row already holds is kept only while the item is unchanged.
+  const item = data.item !== undefined ? data.item : existing?.item;
+  if (data.subCategory !== undefined) {
+    await assertValueInList(subCategoryListFor(item), data.subCategory, {
+      field: 'subCategory',
+      allow: existing?.subCategory && existing.item === item ? [existing.subCategory] : null,
+    });
   }
 }
 
@@ -537,6 +545,20 @@ function assertOrderMode(mode) {
   return mode;
 }
 
+/**
+ * Stationery is bought for the office, never against a style, so there is no
+ * requirement for AS_PER_STYLE to be bounded by. Said plainly here rather than
+ * left to surface as a "no requirement" refusal that would not explain why.
+ */
+function assertStationeryIsBulk(line, orderMode) {
+  if (isStationery(line.item) && orderMode !== 'BULK') {
+    throw ApiError.badRequest(
+      'Stationery is not ordered against a style, so it can only be ordered in BULK mode.',
+      { field: 'orderMode', received: orderMode, allowed: ['BULK'] },
+    );
+  }
+}
+
 function assertExcessWithinCeiling(line, resolvedTolerance) {
   const allowed = D(line.excessAllowed ?? 0);
   // C2: the ceiling is the resolved category tolerance where one has been
@@ -610,9 +632,11 @@ async function alreadyOrderedQty_({ orderId, item, subCategory, accessoriesItem,
       ...LIVE_AGAINST_REQUIREMENT,
       ...(excludeId ? { id: { not: excludeId } } : {}),
     },
-    select: { orderQty: true },
+    select: { orderQty: true, receivedQty: true, status: true },
   });
-  return rows.reduce((a, r) => a.plus(D(r.orderQty)), ZERO);
+  // A COMPLETED PO is finished: it consumed what arrived, not what it asked
+  // for. A PO closed short therefore frees its shortfall for a re-order.
+  return rows.reduce((a, r) => a.plus(D(r.status === 'COMPLETED' ? r.receivedQty : r.orderQty)), ZERO);
 }
 
 /**
@@ -749,23 +773,30 @@ export async function quantityCeiling({
  * turn up wrong - is a large part of what the approval step is FOR.
  *
  * Each entry is [field, label, appliesTo]. `appliesTo` decides whether the
- * field is required for THIS line: an HSN code is needed on everything, but a
- * GSM and a content only mean anything on fabric.
+ * field is required for THIS line: an address is needed on everything, but a
+ * GSM and a content only mean anything on fabric. The HSN code is optional -
+ * the PO screens no longer ask for it.
  */
 const APPROVAL_REQUIREMENTS = [
   ['address', 'a delivery address', () => true],
-  ['hsnCode', 'an HSN code', () => true],
   ['gsm', 'a GSM', (po) => po.item === 'Fabric'],
   ['content', 'a fabric content', (po) => po.item === 'Fabric'],
-  ['colorCode', 'a colour', (po) => po.item === 'Fabric'],
+  ['colorCode', 'a color', (po) => po.item === 'Fabric'],
   ['subCategory', 'a sub-category', (po) => po.item === 'Fabric'],
   ['accessoriesItem', 'an accessory item', (po) => po.item === 'Accessories'],
-  ['subCategory', 'a stationery item', (po) => isStationeryLine(po)],
+  ['subCategory', 'a stationery item', (po) => isStationery(po.item)],
 ];
 
-/** Everything this PO still has to say before a vendor could act on it. */
+/**
+ * Everything this PO still has to say before a vendor could act on it.
+ *
+ * A PO raised before its vendor had an address carries none, and no screen
+ * edits it - so the vendor's address as it stands now counts, and approval
+ * snapshots it onto the PO. Filling it in the Vendor Master is the fix.
+ */
 function missingForApproval(po) {
-  return APPROVAL_REQUIREMENTS.filter(([field, , appliesTo]) => appliesTo(po) && !po[field]).map(
+  const subject = { ...po, address: po.address || po.vendor?.address || null };
+  return APPROVAL_REQUIREMENTS.filter(([field, , appliesTo]) => appliesTo(subject) && !subject[field]).map(
     ([field, label]) => ({ field, label }),
   );
 }
@@ -855,20 +886,39 @@ function project(po) {
 //  QUERIES
 // ===========================================================================
 
+/**
+ * Lines of one style, counting the style a line inherits from its buyer order.
+ *
+ * A line names its own style only sometimes; the rest of the time the style is
+ * the buyer order's, which is what the registers and the printed PO already
+ * display. Filtering has to follow the same precedence or the filter would hide
+ * rows that visibly carry the style it was given.
+ *
+ * Wrapped in `AND` rather than spread as a bare `OR`, because `searchFilter`
+ * also returns an `OR` and the later spread would silently replace this one.
+ */
+function styleFilter(styleId) {
+  if (!styleId) return {};
+  return { AND: [{ OR: [{ styleId }, { styleId: null, order: { styleId } }] }] };
+}
+
 export async function list(query) {
   const {
     page, pageSize, skip, take, orderBy, search, includeDeleted,
-    approvalStatus, status, vendorId, orderId, quotationId, item, orderMode,
-    uom, dateFrom, dateTo, pendingReceipt,
+    approvalStatus, status, vendorId, orderId, styleId, quotationId, containerNo, item, orderMode,
+    uom, dateFrom, dateTo, pendingReceipt, headerId,
   } = query;
 
   const where = {
     ...(includeDeleted ? {} : { deletedAt: null }),
+    ...(headerId ? { headerId } : {}),
     ...(approvalStatus ? { approvalStatus } : {}),
     ...(status ? { status } : {}),
     ...(vendorId ? { vendorId } : {}),
     ...(orderId ? { orderId } : {}),
+    ...styleFilter(styleId),
     ...(quotationId ? { quotationId } : {}),
+    ...(containerNo ? { containerNo } : {}),
     ...(item ? { item } : {}),
     ...(orderMode ? { orderMode } : {}),
     ...(uom ? { uom } : {}),
@@ -895,6 +945,140 @@ export async function list(query) {
   return { rows: rows.map(project), total, page, pageSize };
 }
 
+/** What the document register can sort by - columns of the header itself. */
+export const DOCUMENT_SORTABLE = ['poNo', 'poDate', 'createdAt'];
+
+/**
+ * The register as the vendor sees it: ONE ROW PER PURCHASE ORDER DOCUMENT.
+ *
+ * `list()` answers per line, which is right for a GRN picking what to receive
+ * against, but a three-item PO read there as three purchase orders. This pages
+ * the headers instead; every line-level filter still applies, as "the document
+ * has at least one line that matches".
+ */
+export async function listDocuments(query) {
+  const {
+    page, pageSize, skip, take, orderBy, search, includeDeleted,
+    approvalStatus, status, vendorId, orderId, styleId, quotationId, containerNo, item, orderMode,
+    uom, dateFrom, dateTo, pendingReceipt,
+  } = query;
+
+  const lineWhere = {
+    deletedAt: null,
+    ...(approvalStatus ? { approvalStatus } : {}),
+    ...(status ? { status } : {}),
+    ...(orderId ? { orderId } : {}),
+    ...styleFilter(styleId),
+    ...(quotationId ? { quotationId } : {}),
+    ...(containerNo ? { containerNo } : {}),
+    ...(item ? { item } : {}),
+    ...(orderMode ? { orderMode } : {}),
+    ...(uom ? { uom } : {}),
+    ...(pendingReceipt
+      ? { approvalStatus: 'APPROVED', status: { notIn: ['COMPLETED', 'CANCELLED'] } }
+      : {}),
+    ...searchFilter(search, SEARCH),
+  };
+
+  const where = {
+    ...(includeDeleted ? {} : { deletedAt: null }),
+    ...(vendorId ? { vendorId } : {}),
+    ...(dateFrom || dateTo
+      ? {
+          poDate: {
+            ...(dateFrom ? { gte: new Date(dateFrom) } : {}),
+            ...(dateTo ? { lte: new Date(dateTo) } : {}),
+          },
+        }
+      : {}),
+    lines: { some: lineWhere },
+  };
+
+  const [headers, total] = await Promise.all([
+    prisma.purchaseOrderHeader.findMany({
+      where,
+      orderBy,
+      skip,
+      take,
+      include: {
+        vendor: LIST_INCLUDE.vendor,
+        lines: {
+          where: { deletedAt: null },
+          orderBy: { lineNo: 'asc' },
+          select: {
+            id: true, poId: true, lineNo: true, item: true, subCategory: true,
+            accessoriesItem: true, uom: true, orderQty: true,
+            receivedQty: true, rate: true, amount: true, status: true, approvalStatus: true,
+            workflowState: true, orderId: true, styleId: true, containerNo: true,
+          },
+        },
+      },
+    }),
+    prisma.purchaseOrderHeader.count({ where }),
+  ]);
+
+  const orderIds = [...new Set(headers.flatMap((h) => [h.orderId, ...h.lines.map((l) => l.orderId)]).filter(Boolean))];
+  const orders = orderIds.length
+    ? await prisma.buyerOrder.findMany({
+        where: { id: { in: orderIds } },
+        select: { id: true, orderNo: true, style: { select: { styleNo: true } } },
+      })
+    : [];
+  const orderNo = new Map(orders.map((o) => [o.id, o.orderNo]));
+  /** The style a line shows when it does not name one of its own. */
+  const orderStyleNo = new Map(orders.map((o) => [o.id, o.style?.styleNo ?? null]));
+
+  // Read only the styles a line named itself; the rest came back with the order.
+  const ownStyleIds = [...new Set(headers.flatMap((h) => h.lines.map((l) => l.styleId)).filter(Boolean))];
+  const ownStyles = ownStyleIds.length
+    ? await prisma.style.findMany({ where: { id: { in: ownStyleIds } }, select: { id: true, styleNo: true } })
+    : [];
+  const styleNo = new Map(ownStyles.map((s) => [s.id, s.styleNo]));
+
+  const rows = headers.map((h) => {
+    const live = h.lines.filter((l) => l.approvalStatus !== 'REJECTED' && l.status !== 'CANCELLED');
+    // With every line rejected, the fulfilment status is still the lines' own.
+    const notCancelled = h.lines.filter((l) => l.status !== 'CANCELLED');
+    const statuses = [...new Set((live.length ? live : notCancelled).map((l) => l.status))];
+    const uoms = [...new Set(h.lines.map((l) => l.uom))];
+    const sum = (key) => live.reduce((a, l) => a.plus(D(l[key])), ZERO).toFixed(4);
+    return {
+      id: h.id,
+      poNo: h.poNo,
+      poDate: h.poDate,
+      vendor: h.vendor,
+      deliveryDate: h.deliveryDate,
+      lineCount: h.lines.length,
+      lines: h.lines,
+      totalAmount: live.reduce((a, l) => a.plus(D(l.amount)), ZERO).toFixed(2),
+      /** Quantities only add up when every line is in the same unit. */
+      uom: uoms.length === 1 ? uoms[0] : null,
+      orderQty: uoms.length === 1 ? sum('orderQty') : null,
+      receivedQty: uoms.length === 1 ? sum('receivedQty') : null,
+      orderNos: [...new Set([h.orderId, ...h.lines.map((l) => l.orderId)].filter(Boolean).map((id) => orderNo.get(id)).filter(Boolean))],
+      /** Each line's own style where it has one, otherwise its buyer order's. */
+      styleNos: [...new Set(
+        [
+          orderStyleNo.get(h.orderId),
+          ...h.lines.map((l) => (l.styleId ? styleNo.get(l.styleId) : orderStyleNo.get(l.orderId))),
+        ].filter(Boolean),
+      )],
+      /** The container(s) this document buys for - the header's, and any a line overrode. */
+      containerNos: [...new Set([h.containerNo, ...h.lines.map((l) => l.containerNo)].filter(Boolean))],
+      approvalStatus: documentStatus(h.lines.map((l) => ({ status: l.status === 'CANCELLED' ? 'CANCELLED' : l.approvalStatus }))),
+      /**
+       * Fulfilment: the one status every live line shares, or "in progress"
+       * when they differ. A rejected PO is not a cancelled one - its lines keep
+       * their own fulfilment status; only all-cancelled lines read Cancelled.
+       */
+      status: statuses.length === 1 ? statuses[0] : statuses.length ? 'IN_PROGRESS' : 'CANCELLED',
+      workflowState: h.lines.length === 1 ? h.lines[0].workflowState : null,
+    };
+  });
+
+  return { rows, total, page, pageSize };
+}
+
 /**
  * Full detail: the PO, the chain it came from, what has been received against
  * it, whether it may still be changed, and the trail.
@@ -913,22 +1097,33 @@ export async function getById(id) {
       orderBy: { actedAt: 'asc' },
     }),
     receiptSummary(id),
-    prisma.gatePass.findMany({
-      where: { purchaseOrderId: id, deletedAt: null },
-      orderBy: { gatePassDate: 'asc' },
-      select: {
-        id: true,
-        gatePassNo: true,
-        gatePassDate: true,
-        type: true,
-        qty: true,
-        receivedQty: true,
-        variationPct: true,
-        uom: true,
-        status: true,
-        purpose: true,
-      },
-    }),
+    prisma.gatePass
+      .findMany({
+        // This PO may be line 1 of a pass or a further line of the same lorry.
+        where: { OR: [{ purchaseOrderId: id }, { extraLines: { some: { purchaseOrderId: id } } }], deletedAt: null },
+        orderBy: { gatePassDate: 'asc' },
+        select: {
+          id: true,
+          gatePassNo: true,
+          gatePassDate: true,
+          type: true,
+          purchaseOrderId: true,
+          qty: true,
+          receivedQty: true,
+          variationPct: true,
+          uom: true,
+          status: true,
+          purpose: true,
+          extraLines: {
+            where: { purchaseOrderId: id },
+            select: { qty: true, receivedQty: true, variationPct: true, uom: true },
+          },
+        },
+      })
+      // The quantities shown are this PO's line, wherever it sits on the pass.
+      .then((rows) => rows.map(({ extraLines, purchaseOrderId, ...gp }) => (
+        purchaseOrderId === id || !extraLines[0] ? gp : { ...gp, ...extraLines[0] }
+      ))),
     // The shared workflow position, so this screen draws the same progress
     // trail as every other approvable document in the system.
     engine.statusOf('PURCHASE_ORDER', id),
@@ -1011,6 +1206,7 @@ async function receiptSummary(purchaseOrderId) {
       grnNo: true,
       grnDate: true,
       billNo: true,
+      invoiceNo: true,
       rollNo: true,
       receivingQty: true,
       inventoryRate: true,
@@ -1039,7 +1235,9 @@ async function receiptSummary(purchaseOrderId) {
 /** Counts what has been raised against a PO. */
 async function downstreamUsage(purchaseOrderId) {
   const [gatePasses, grns] = await Promise.all([
-    prisma.gatePass.count({ where: { purchaseOrderId, deletedAt: null } }),
+    prisma.gatePass.count({
+      where: { OR: [{ purchaseOrderId }, { extraLines: { some: { purchaseOrderId } } }], deletedAt: null },
+    }),
     prisma.grn.count({ where: { purchaseOrderId, deletedAt: null } }),
   ]);
   return { gatePasses, grns, total: gatePasses + grns };
@@ -1082,9 +1280,146 @@ function editability(po, usage) {
  * and have it kept.
  */
 export async function create(input, actorId) {
-  await validateDropdowns(input);
+  // A single PO is a one-line document, numbered exactly as it always was.
+  const { lines } = await createDocumentInternal(
+    {
+      poNo: input.poId,
+      poDate: input.poDate,
+      vendorId: input.vendorId,
+      address: input.address,
+      orderId: input.orderId,
+      containerNo: input.containerNo,
+      lines: [input],
+    },
+    actorId,
+  );
+  return project(lines[0]);
+}
 
+/**
+ * MULTI-LINE: one purchase order, many items, one vendor.
+ *
+ * Every line is judged exactly as a single PO always was - its own order
+ * mode, requirement ceiling, frozen tolerances - and all of it happens in ONE
+ * transaction, so a document is either raised whole or not at all. Two lines
+ * for the same material on the same buyer order are judged cumulatively,
+ * because the in-transaction ceiling check sees the line written before it.
+ */
+export async function createDocument(input, actorId) {
+  const { header } = await createDocumentInternal(input, actorId);
+  return getDocument(header.id);
+}
+
+async function createDocumentInternal(input, actorId) {
+  if (!input.lines?.length) {
+    throw ApiError.badRequest('A purchase order needs at least one item', { field: 'lines' });
+  }
   const vendor = await resolveVendor(input.vendorId);
+  const poDate = input.poDate ? new Date(input.poDate) : new Date();
+
+  const dup = duplicateMaterial(input.lines, (l) =>
+    // Two sizes of one material are two lines, not a duplicate - and nor are
+    // the same material for two different containers, which is two separate
+    // deliveries the vendor has to make.
+    [l.item, l.subCategory ?? '', l.accessoriesItem ?? '', l.size ?? '', l.colorCode ?? '',
+      l.uom, l.orderId ?? input.orderId ?? '', l.styleId ?? '',
+      l.containerNo ?? input.containerNo ?? ''].join('|'),
+  );
+  if (dup) {
+    throw ApiError.badRequest(
+      `Lines ${dup.first + 1} and ${dup.second + 1} order the same material. Combine them into one line.`,
+      { field: `lines.${dup.second}` },
+    );
+  }
+
+  // Every line checked BEFORE a number is drawn, so a document with one bad
+  // line is refused whole and burns nothing from the vendor's series.
+  const prepared = [];
+  for (const [i, line] of input.lines.entries()) {
+    try {
+      prepared.push(
+        await prepareLine(
+          {
+            ...line,
+            orderId: line.orderId ?? input.orderId,
+            containerNo: line.containerNo ?? input.containerNo,
+          },
+          { vendor, poDate },
+        ),
+      );
+    } catch (err) {
+      if (input.lines.length > 1 && err?.message) err.message = `Line ${i + 1}: ${err.message}`;
+      throw err;
+    }
+  }
+
+  const created = await prisma.$transaction(
+    async (tx) => {
+      const poNo =
+        input.poNo?.trim() || (await nextNumber('PURCHASE_ORDER', { scopeKey: poSeriesKey(vendor), tx }));
+      const [clash, headerClash] = await Promise.all([
+        tx.purchaseOrder.findUnique({ where: { poId: poNo }, select: { id: true } }),
+        tx.purchaseOrderHeader.findUnique({ where: { poNo }, select: { id: true } }),
+      ]);
+      if (clash || headerClash) throw ApiError.conflict('This PO ID already exists', { field: 'poId' });
+
+      const header = await tx.purchaseOrderHeader.create({
+        data: {
+          poNo,
+          poDate,
+          vendorId: vendor.id,
+          // Excel: "Address" (Auto, from Vendor Master). Snapshotted, because the
+          // PO is a document that was sent.
+          address: input.address ?? vendor.address ?? null,
+          orderId: input.orderId ?? prepared[0].order?.id ?? null,
+          // The document default. Lines carry their own copy, so a report
+          // never has to read two rows to learn which container a line is for.
+          containerNo: input.containerNo ?? prepared[0].input.containerNo ?? null,
+          deliveryDate: input.deliveryDate ? new Date(input.deliveryDate) : null,
+          paymentTerms: input.paymentTerms ?? null,
+          remarks: input.headerRemarks ?? null,
+          createdById: actorId,
+          updatedById: actorId,
+        },
+      });
+
+      const lines = [];
+      for (const [i, ctx] of prepared.entries()) {
+        lines.push(await writeLine(tx, ctx, { header, lineNo: i + 1, actorId }));
+      }
+      return { header, lines };
+    },
+    { timeout: 30_000, maxWait: 10_000 },
+  );
+
+  for (const [i, po] of created.lines.entries()) {
+    const { amount, quotation, order } = prepared[i];
+    await recordHistory(po, 'SUBMITTED', {
+      toStatus: 'PENDING',
+      actorId,
+      remarks:
+        `PO raised on ${vendor.vendorName}: ${D(po.orderQty).toFixed(4)} ${po.uom} at ` +
+        `${D(po.rate).toFixed(4)} = ${amount.toFixed(2)}` +
+        (quotation ? ` (quotation ${quotation.quotationNo})` : '') +
+        (order ? ` for order ${order.orderNo}` : '') +
+        (created.lines.length > 1 ? ` - line ${po.lineNo} of ${created.lines.length}` : ''),
+    });
+  }
+
+  return created;
+}
+
+/**
+ * Everything about one PO line that can be decided before the transaction:
+ * the dropdowns, the order and quotation it rests on, the mode, the frozen
+ * tolerance, a first (fast) pass of both ceilings, and the amount.
+ */
+async function prepareLine(input, { vendor, poDate }) {
+  await validateDropdowns(input);
+  // The item has to be one the Item Master holds - the PO screen picks it
+  // from there, and the GRN against this line will receive into it.
+  await masterItemFor(input);
+
   const order = await resolveOrder(input.orderId);
   const quotation = await resolveQuotation(input.quotationId, vendor.id);
   const style = (await resolveStyle(input.styleId)) ?? order?.style ?? null;
@@ -1099,6 +1434,7 @@ export async function create(input, actorId) {
 
   // C1: the mode is explicit. There is no default here and none on the column.
   const orderMode = assertOrderMode(input.orderMode);
+  assertStationeryIsBulk(line, orderMode);
 
   // ---- C2: THE TOLERANCE, RESOLVED ONCE ---------------------------------
   //
@@ -1107,7 +1443,6 @@ export async function create(input, actorId) {
   // for weeks; the receipt tolerance the GRN will judge those deliveries by is
   // frozen at this moment, so an edit to the master in between cannot change
   // the rules mid-flight.
-  const poDate = input.poDate ? new Date(input.poDate) : new Date();
   const category = categoryOfLine(line);
   const resolvedTolerance = await toleranceMaster.resolveCategoryTolerance(null, {
     category,
@@ -1121,7 +1456,7 @@ export async function create(input, actorId) {
 
   // A first pass outside the transaction, so an over-ceiling PO is refused
   // before a document number is drawn. The authoritative pass is the one
-  // inside the transaction below.
+  // inside the transaction (writeLine).
   assertWithinCeiling(
     await quantityCeiling({
       order,
@@ -1137,9 +1472,6 @@ export async function create(input, actorId) {
   );
 
   // C9: an AS_PER_STYLE order has to have a requirement to be bounded by.
-  // Refused here, with the reason, rather than quietly falling through to an
-  // unbounded order - which is what "requirement is never silently treated as
-  // zero" means in practice on this path.
   if (orderMode === 'AS_PER_STYLE') {
     assertRequirement({
       style: style ?? order?.style ?? null,
@@ -1153,97 +1485,338 @@ export async function create(input, actorId) {
   // THE formula. Nothing the client sent contributes to it but qty and rate.
   const amount = calculateAmount(input.orderQty, input.rate);
 
-  // The number and the row are taken together: a rolled-back PO must not burn a
-  // number out of the vendor's series.
-  const po = await prisma.$transaction(async (tx) => {
-    const poId =
-      input.poId?.trim() ||
-      (await nextNumber('PURCHASE_ORDER', { scopeKey: poSeriesKey(vendor), tx }));
+  return { input, vendor, order, quotation, style, line, orderMode, resolvedTolerance, poDate, amount };
+}
 
-    const clash = await tx.purchaseOrder.findUnique({ where: { poId }, select: { id: true } });
-    if (clash) throw ApiError.conflict('This PO ID already exists', { field: 'poId' });
+/** Writes one prepared line on the caller's transaction, after the authoritative ceiling. */
+async function writeLine(tx, ctx, { header, lineNo, actorId }) {
+  const { input, vendor, order, quotation, style, line, orderMode, resolvedTolerance, poDate, amount } = ctx;
 
-    // ---- C1: THE AUTHORITATIVE CHECK ------------------------------------
-    //
-    // Re-run inside the transaction, against rows this transaction can see,
-    // immediately before the insert. Between the preview and here another PO
-    // for the same fabric on the same buyer order may have been committed;
-    // only this pass can see it. The same pure function decides both times.
-    const ceiling = await quantityCeiling({
-      order,
-      style,
-      orderMode,
-      ...line,
-      orderQty: input.orderQty,
-      excessAllowed: input.excessAllowed ?? 0,
-      resolvedTolerance,
+  // ---- C1: THE AUTHORITATIVE CHECK ------------------------------------
+  //
+  // Re-run inside the transaction, against rows this transaction can see -
+  // including the lines of this same document written just before this one.
+  const ceiling = await quantityCeiling({
+    order,
+    style,
+    orderMode,
+    ...line,
+    orderQty: input.orderQty,
+    excessAllowed: input.excessAllowed ?? 0,
+    resolvedTolerance,
+    poDate,
+    tx,
+  });
+  assertWithinCeiling(ceiling, line);
+
+  return tx.purchaseOrder.create({
+    data: {
+      headerId: header.id,
+      lineNo,
+      poId: lineNumber(header.poNo, lineNo),
       poDate,
-      tx,
-    });
-    assertWithinCeiling(ceiling, line);
+      item: input.item,
+      subCategory: input.subCategory ?? null,
+      accessoriesItem: input.accessoriesItem ?? null,
+      size: input.size ?? null,
+      excessAllowed: D(input.excessAllowed ?? 0),
+      vendorId: vendor.id,
+      address: header.address,
+      uom: input.uom,
+      orderQty: D(input.orderQty),
+      rate: D(input.rate),
+      amount,
+      hsnCode: input.hsnCode ?? null,
+      gsm: input.gsm ?? null,
+      content: input.content ?? null,
+      colorCode: input.colorCode ?? null,
+      count: input.count ?? null,
+      // Already defaulted from the document header by createDocumentInternal.
+      containerNo: input.containerNo ?? null,
+      status: 'PENDING',
+      remarks: input.remarks ?? null,
+      orderMode,
+      // C1: frozen at creation. Never recomputed on read, so a later BOM
+      // edit cannot move a ceiling that has already been applied here.
+      computedRequirementQty: ceiling.persist.computedRequirementQty,
+      requirementBasis: ceiling.persist.requirementBasis,
+      bulkVarianceQty: ceiling.persist.bulkVarianceQty,
+      // C2: category and BOTH tolerances, frozen. The GRN reads these rather
+      // than re-resolving, which is what makes a receipt weeks later
+      // reproducible.
+      category: ceiling.persist.category,
+      orderTolerancePct: ceiling.persist.orderTolerancePct,
+      receiptTolerancePct: ceiling.persist.receiptTolerancePct,
+      toleranceRuleId: ceiling.persist.toleranceRuleId,
+      toleranceBasis: ceiling.persist.toleranceBasis,
+      orderId: order?.id ?? null,
+      styleId: style?.id ?? null,
+      quotationId: quotation?.id ?? null,
+      // A PO is always raised pending; nobody self-approves on create.
+      approvalStatus: 'PENDING',
+      createdById: actorId,
+      updatedById: actorId,
+    },
+    include: LIST_INCLUDE,
+  });
+}
 
-    return tx.purchaseOrder.create({
-      data: {
-        poId,
-        poDate,
-        item: input.item,
-        subCategory: input.subCategory ?? null,
-        accessoriesItem: input.accessoriesItem ?? null,
-        accessoryType: input.accessoryType ?? null,
-        excessAllowed: D(input.excessAllowed ?? 0),
-        vendorId: vendor.id,
-        // Excel: "Address" (Auto, from Vendor Master). Snapshotted, because the
-        // PO is a document that was sent - a later vendor edit must not silently
-        // rewrite where the goods were once asked to go.
-        address: input.address ?? vendor.address ?? null,
-        uom: input.uom,
-        orderQty: D(input.orderQty),
-        rate: D(input.rate),
-        amount,
-        hsnCode: input.hsnCode ?? null,
-        gsm: input.gsm ?? null,
-        content: input.content ?? null,
-        colorCode: input.colorCode ?? null,
-        count: input.count ?? null,
-        status: 'PENDING',
-        remarks: input.remarks ?? null,
-        orderMode,
-        // C1: frozen at creation. Never recomputed on read, so a later BOM
-        // edit cannot move a ceiling that has already been applied here.
-        computedRequirementQty: ceiling.persist.computedRequirementQty,
-        requirementBasis: ceiling.persist.requirementBasis,
-        bulkVarianceQty: ceiling.persist.bulkVarianceQty,
-        // C2: category and BOTH tolerances, frozen. The GRN reads these rather
-        // than re-resolving, which is what makes a receipt weeks later
-        // reproducible.
-        category: ceiling.persist.category,
-        orderTolerancePct: ceiling.persist.orderTolerancePct,
-        receiptTolerancePct: ceiling.persist.receiptTolerancePct,
-        toleranceRuleId: ceiling.persist.toleranceRuleId,
-        toleranceBasis: ceiling.persist.toleranceBasis,
-        orderId: order?.id ?? null,
-        styleId: style?.id ?? null,
-        quotationId: quotation?.id ?? null,
-        // A PO is always raised pending; nobody self-approves on create.
-        approvalStatus: 'PENDING',
-        createdById: actorId,
-        updatedById: actorId,
+// ---------------------------------------------------------------------------
+//  THE DOCUMENT - what the vendor receives
+// ---------------------------------------------------------------------------
+
+export async function getDocument(headerId) {
+  const header = await prisma.purchaseOrderHeader.findFirst({
+    where: { id: headerId, deletedAt: null },
+    include: {
+      vendor: INCLUDE.vendor,
+      lines: {
+        where: { deletedAt: null },
+        orderBy: { lineNo: 'asc' },
+        include: LIST_INCLUDE,
       },
-      include: LIST_INCLUDE,
-    });
+    },
   });
+  if (!header) throw ApiError.notFound('Purchase order');
+  const order = header.orderId
+    ? await prisma.buyerOrder.findUnique({ where: { id: header.orderId }, select: { id: true, orderNo: true } })
+    : null;
+  const lineIds = header.lines.map((l) => l.id);
+  const [history, grns] = await Promise.all([
+    prisma.approvalHistory.findMany({
+      where: { documentType: 'PURCHASE_ORDER', documentId: { in: lineIds } },
+      orderBy: { actedAt: 'asc' },
+    }),
+    /*
+     * What came in against each line - so the PO says not only how much has
+     * arrived but on which receipts. A reversed receipt is listed and marked:
+     * it no longer counts towards `receivedQty`, but it happened.
+     */
+    prisma.grn.findMany({
+      where: { purchaseOrderId: { in: lineIds }, deletedAt: null },
+      orderBy: [{ grnDate: 'asc' }, { grnNo: 'asc' }],
+      select: {
+        id: true,
+        headerId: true,
+        grnNo: true,
+        grnDate: true,
+        billNo: true,
+        invoiceNo: true,
+        purchaseOrderId: true,
+        receivingQty: true,
+        uom: true,
+        reversedAt: true,
+      },
+    }),
+  ]);
+  const receiptsByLine = new Map(lineIds.map((id) => [id, []]));
+  for (const g of grns) {
+    receiptsByLine.get(g.purchaseOrderId)?.push({ ...g, reversed: Boolean(g.reversedAt) });
+  }
+  const lines = header.lines.map((l) => ({
+    ...project(l),
+    receipts: receiptsByLine.get(l.id) ?? [],
+    // What approval would still refuse this line for, so the document can say
+    // so before anybody presses Approve. The header's vendor carries the
+    // address the check falls back to.
+    missingForApproval:
+      l.approvalStatus === 'PENDING' && l.status !== 'CANCELLED'
+        ? missingForApproval({ ...l, vendor: header.vendor })
+        : [],
+  }));
+  const live = lines.filter((l) => l.approvalStatus !== 'REJECTED' && l.status !== 'CANCELLED');
+  return {
+    ...header,
+    order,
+    lines,
+    lineCount: lines.length,
+    totalAmount: live.reduce((a, l) => a.plus(D(l.amount)), ZERO).toFixed(2),
+    status: documentStatus(lines.map((l) => ({ status: l.status === 'CANCELLED' ? 'CANCELLED' : l.approvalStatus }))),
+    pendingLines: lines.filter((l) => l.approvalStatus === 'PENDING').length,
+    history,
+    createdById: header.createdById,
+  };
+}
 
-  await recordHistory(po, 'SUBMITTED', {
-    toStatus: 'PENDING',
-    actorId,
-    remarks:
-      `PO raised on ${vendor.vendorName}: ${D(input.orderQty).toFixed(4)} ${input.uom} at ` +
-      `${D(input.rate).toFixed(4)} = ${amount.toFixed(2)}` +
-      (quotation ? ` (quotation ${quotation.quotationNo})` : '') +
-      (order ? ` for order ${order.orderNo}` : ''),
-  });
+/**
+ * Approves every pending line of a document.
+ *
+ * Every line is checked first - complete enough to send, and resting on a
+ * quotation that is still approved - so one bad line refuses the whole
+ * decision instead of leaving the document half approved.
+ */
+export async function approveDocument(headerId, { remarks } = {}, actor) {
+  const doc = await getDocument(headerId);
+  const pending = doc.lines.filter((l) => l.approvalStatus === 'PENDING' && l.status !== 'CANCELLED');
+  if (!pending.length) throw ApiError.badRequest('Nothing on this purchase order is waiting for a decision.');
+  for (const line of pending) {
+    try {
+      assertApprovable(line);
+    } catch (err) {
+      if (err?.message) err.message = `Line ${line.lineNo} (${line.poId}): ${err.message}`;
+      throw err;
+    }
+  }
+  for (const line of pending) await approve(line.id, { remarks }, actor);
+  return getDocument(headerId);
+}
 
-  return project(po);
+/**
+ * One delivery address for the whole document: the header and every line not
+ * yet decided. A decided line was sent with the address it had, and keeps it.
+ */
+export async function setDocumentAddress(headerId, { address }, actorId) {
+  const header = await prisma.purchaseOrderHeader.findFirst({ where: { id: headerId, deletedAt: null } });
+  if (!header) throw ApiError.notFound('Purchase order');
+  await prisma.$transaction([
+    prisma.purchaseOrderHeader.update({ where: { id: headerId }, data: { address, updatedById: actorId } }),
+    prisma.purchaseOrder.updateMany({
+      where: { headerId, deletedAt: null, approvalStatus: 'PENDING', status: { not: 'CANCELLED' } },
+      data: { address, updatedById: actorId },
+    }),
+  ]);
+  return getDocument(headerId);
+}
+
+export async function rejectDocument(headerId, { reason }, actor) {
+  const doc = await getDocument(headerId);
+  const pending = doc.lines.filter((l) => l.approvalStatus === 'PENDING');
+  if (!pending.length) throw ApiError.badRequest('Nothing on this purchase order is waiting for a decision.');
+  for (const line of pending) await reject(line.id, { reason }, actor);
+  return getDocument(headerId);
+}
+
+/**
+ * The whole document as the vendor receives it - every live line.
+ *
+ * ---------------------------------------------------------------------------
+ *  THE SAME CONTRACT AS `printView`, WITH `lines` WHERE THAT HAS `line`
+ *
+ *  The office raises accessories on the multi-line form and fabric on the
+ *  single one, so these two payloads feed what the mill reads as "the purchase
+ *  order" - and they used to print as two different documents: this one had no
+ *  ship-to block, no terms and no approval line. A vendor cannot be expected to
+ *  know that the sheet without the terms is bound by the same ones.
+ *
+ *  So this returns the shape `printView` returns, and both are rendered by one
+ *  template. A field added to the PO sheet now appears on both or neither.
+ * ---------------------------------------------------------------------------
+ */
+export async function printDocument(headerId) {
+  const doc = await getDocument(headerId);
+  const lines = doc.lines.filter((l) => l.approvalStatus !== 'REJECTED' && l.status !== 'CANCELLED');
+  const total = lines.reduce((a, l) => a.plus(D(l.amount)), ZERO);
+  /** One PO per style is the norm: the header speaks for the lines when they agree. */
+  const orderNos = [...new Set(lines.map((l) => l.order?.orderNo).filter(Boolean))];
+  const styleNos = [...new Set(lines.map((l) => l.style?.styleNo ?? l.order?.style?.styleNo).filter(Boolean))];
+  /**
+   * The container is the one reference a multi-line PO genuinely splits on:
+   * the office buys cloth for one shipment and trims for the next on a single
+   * sheet, which is why the line carries its own column at all. So it is
+   * counted separately from the order and the style - lines that disagree on
+   * the container must not push the order number down into the rows with it.
+   */
+  const containerNos = [...new Set(lines.map((l) => l.containerNo).filter(Boolean))];
+  const fullyApproved = lines.length > 0 && lines.every((l) => l.approvalStatus === 'APPROVED');
+  return {
+    documentTitle: 'PURCHASE ORDER',
+    poId: doc.poNo,
+    poDate: doc.poDate,
+    deliveryDate: doc.deliveryDate,
+    paymentTerms: doc.paymentTerms,
+    /** A PO that has not been approved must not print as though it had been. */
+    printable: fullyApproved,
+    printWarning: fullyApproved
+      ? null
+      : 'Not every line on this purchase order is approved. It is a draft, not an '
+        + 'instruction to a vendor.',
+    vendor: {
+      name: doc.vendor.vendorName,
+      code: doc.vendor.vendorCode,
+      /** The address as it stood when the PO was raised, not as it stands now. */
+      address: doc.address ?? doc.vendor.address ?? null,
+      pinCode: doc.vendor.pinCode,
+      gstNo: doc.vendor.gstNo,
+      contactPerson: doc.vendor.contactPerson,
+      phone: doc.vendor.phone,
+      email: doc.vendor.email,
+    },
+    lines: lines.map((l) => ({
+      lineNo: l.lineNo,
+      poId: l.poId,
+      item: l.item,
+      subCategory: l.subCategory,
+      accessoriesItem: l.accessoriesItem,
+      size: l.size,
+      colorCode: l.colorCode,
+      gsm: l.gsm,
+      content: l.content,
+      hsnCode: l.hsnCode,
+      uom: l.uom,
+      orderQty: l.orderQty,
+      rate: l.rate,
+      amount: l.amount,
+      /**
+       * Composed here, by the same expression the single-PO sheet uses, so the
+       * two sheets describe the same goods in the same words. The office raises
+       * accessories on this form and fabric on the other; a description that
+       * differed between them would read as a difference in the goods.
+       */
+      description: [l.item, l.subCategory, l.accessoriesItem,
+        l.size ? `Size ${l.size}` : null, l.content, l.gsm, l.count, l.colorCode]
+        .filter(Boolean)
+        .join(' / '),
+      excessAllowedPct: D(l.excessAllowed).mul(100).toFixed(2),
+      approvalStatus: l.approvalStatus,
+      approvedByName: l.approvedByName,
+      approvedAt: l.approvedAt,
+      orderNo: l.order?.orderNo ?? null,
+      /** A line may name its own style; otherwise it is the buyer order's. */
+      styleNo: l.style?.styleNo ?? l.order?.style?.styleNo ?? null,
+      containerNo: l.containerNo ?? null,
+      // Single-form POs keep their remarks on the line, not the header.
+      remarks: l.remarks && l.remarks !== doc.remarks ? l.remarks : null,
+    })),
+    totals: {
+      amount: total.toFixed(2),
+      amountInWords: amountInWords(total),
+    },
+    /**
+     * The header speaks for the lines only where they agree. A multi-line PO
+     * whose lines name different orders or styles cannot be summed up in one
+     * heading, so the template prints each row's own instead.
+     */
+    references: {
+      orderNo: doc.order?.orderNo ?? (orderNos.length === 1 ? orderNos[0] : null),
+      styleNo: styleNos.length === 1 ? styleNos[0] : null,
+      containerNo: doc.containerNo ?? (containerNos.length === 1 ? containerNos[0] : null),
+      perLine: orderNos.length > 1 || styleNos.length > 1,
+      containerPerLine: containerNos.length > 1,
+    },
+    /**
+     * A document is approved when every line on it is. The names are the one
+     * line's where there is only one; several approvers cannot sign as one.
+     */
+    approval: {
+      status: fullyApproved ? 'APPROVED' : 'PENDING',
+      approvedByName: lines.length === 1 ? lines[0].approvedByName : null,
+      approvedAt: lines.length === 1 ? lines[0].approvedAt : null,
+      rejectionReason: null,
+    },
+    remarks: doc.remarks,
+    company: {
+      name: env.COMPANY_NAME,
+      address: env.COMPANY_ADDRESS,
+      gstin: env.COMPANY_GSTIN,
+    },
+    printedAt: new Date().toISOString(),
+  };
+}
+
+/** Header and line remarks as one printed note, without repeating a shared one. */
+function joinRemarks(...parts) {
+  const unique = [...new Set(parts.map((p) => p?.trim()).filter(Boolean))];
+  return unique.length ? unique.join('\n') : null;
 }
 
 /** The vendor's PO series key - "Vendor initial + no" on the PO sheet. */
@@ -1284,7 +1857,14 @@ export async function update(id, input, actorId) {
     );
   }
 
-  await validateDropdowns(input, input.item ?? existing.item);
+  await validateDropdowns(input, existing);
+
+  // An edit that changes what is being bought must still name a master item.
+  if (PO_ITEM_IDENTITY.some((k) => input[k] !== undefined)) {
+    await masterItemFor(
+      Object.fromEntries(PO_ITEM_IDENTITY.map((k) => [k, input[k] !== undefined ? input[k] : existing[k]])),
+    );
+  }
 
   const vendorId = input.vendorId ?? existing.vendorId;
   const vendor = await resolveVendor(vendorId);
@@ -1311,6 +1891,7 @@ export async function update(id, input, actorId) {
   };
   // C1: an edit may switch mode, but it may not leave it unstated.
   const orderMode = assertOrderMode(input.orderMode ?? existing.orderMode);
+  assertStationeryIsBulk(merged, orderMode);
   const orderQty = input.orderQty !== undefined ? D(input.orderQty) : D(existing.orderQty);
   const rate = input.rate !== undefined ? D(input.rate) : D(existing.rate);
 
@@ -1388,7 +1969,7 @@ export async function update(id, input, actorId) {
       ...(input.item !== undefined ? { item: input.item } : {}),
       ...(input.subCategory !== undefined ? { subCategory: input.subCategory } : {}),
       ...(input.accessoriesItem !== undefined ? { accessoriesItem: input.accessoriesItem } : {}),
-      ...(input.accessoryType !== undefined ? { accessoryType: input.accessoryType } : {}),
+      ...(input.size !== undefined ? { size: input.size } : {}),
       ...(input.excessAllowed !== undefined ? { excessAllowed: D(input.excessAllowed) } : {}),
       ...(input.vendorId !== undefined ? { vendorId: input.vendorId } : {}),
       ...(input.address !== undefined ? { address: input.address } : {}),
@@ -1398,6 +1979,7 @@ export async function update(id, input, actorId) {
       ...(input.content !== undefined ? { content: input.content } : {}),
       ...(input.colorCode !== undefined ? { colorCode: input.colorCode } : {}),
       ...(input.count !== undefined ? { count: input.count } : {}),
+      ...(input.containerNo !== undefined ? { containerNo: input.containerNo } : {}),
       ...(input.remarks !== undefined ? { remarks: input.remarks } : {}),
       orderMode,
       ...(input.orderId !== undefined ? { orderId: input.orderId } : {}),
@@ -1440,7 +2022,10 @@ export async function update(id, input, actorId) {
  * is approved is provably qty x rate and not whatever a stale row held.
  */
 export async function approve(id, { remarks }, actor) {
-  const po = await prisma.purchaseOrder.findFirst({ where: { id, deletedAt: null } });
+  const po = await prisma.purchaseOrder.findFirst({
+    where: { id, deletedAt: null },
+    include: { vendor: { select: { address: true } } },
+  });
   if (!po) throw ApiError.notFound('Purchase order');
 
   if (po.approvalStatus !== 'PENDING') {
@@ -1495,6 +2080,9 @@ export async function approve(id, { remarks }, actor) {
         // Recomputed and stamped one last time, so what is approved is
         // provably qty x rate and not whatever a stale row held.
         amount,
+        // The address the vendor is sent, snapshotted now if the PO was
+        // raised before the vendor had one.
+        ...(po.address ? {} : { address: po.vendor.address }),
         // An approved PO is live procurement, not a pending draft.
         status: po.status === 'PENDING' ? 'IN_PROGRESS' : po.status,
       },
@@ -1674,6 +2262,71 @@ export async function setStatus(id, status, actorId) {
   return project(updated);
 }
 
+/**
+ * CLOSES A PO LINE WHOSE REMAINDER IS NOT COMING.
+ *
+ * The vendor has said the rest will not be supplied, so the line stops
+ * expecting it. Nothing received is cancelled; part received is COMPLETED at
+ * what arrived - which is what the requirement ceiling then counts, so the
+ * shortfall can be bought elsewhere. The reason goes on the trail.
+ *
+ * Refused while goods are at the gate against it with no GRN yet: those are
+ * coming, and closing the line under them would leave a pass with nothing to
+ * receive into.
+ */
+export async function closeShort(id, { reason }, actorId) {
+  const po = await prisma.purchaseOrder.findFirst({ where: { id, deletedAt: null } });
+  if (!po) throw ApiError.notFound('Purchase order');
+  if (po.approvalStatus !== 'APPROVED') {
+    throw ApiError.badRequest(`${po.poId} is ${po.approvalStatus.toLowerCase()}. Only an approved PO is closed; a pending one is rejected or edited.`);
+  }
+  if (['COMPLETED', 'CANCELLED'].includes(po.status)) {
+    throw ApiError.badRequest(`${po.poId} is already ${po.status.toLowerCase()}.`);
+  }
+  const pending = D(po.orderQty).minus(D(po.receivedQty));
+  if (!pending.greaterThan(0)) {
+    throw ApiError.badRequest(`${po.poId} has nothing left to arrive.`);
+  }
+  const atGate = await prisma.gatePass.count({
+    where: {
+      OR: [{ purchaseOrderId: id }, { extraLines: { some: { purchaseOrderId: id } } }],
+      deletedAt: null,
+      grns: { none: { deletedAt: null, purchaseOrderId: id } },
+    },
+  });
+  if (atGate > 0) {
+    throw ApiError.conflict(
+      `${atGate} gate pass(es) are allocated to ${po.poId} with no GRN yet. Receive or cancel them before closing it.`,
+    );
+  }
+
+  const status = D(po.receivedQty).greaterThan(0) ? 'COMPLETED' : 'CANCELLED';
+  const remarks = `Closed with ${pending.toFixed(4)} ${po.uom} not coming: ${reason}`;
+  const updated = await prisma.$transaction(async (tx) => {
+    const row = await tx.purchaseOrder.update({
+      where: { id },
+      data: {
+        status,
+        ...(status === 'CANCELLED' ? { workflowState: 'CANCELLED' } : {}),
+        updatedById: actorId,
+      },
+      include: LIST_INCLUDE,
+    });
+    await engine.record(tx, {
+      documentType: 'PURCHASE_ORDER',
+      documentId: id,
+      documentNo: row.poId,
+      action: status === 'CANCELLED' ? 'CANCELLED' : 'SUBMITTED',
+      fromStatus: po.status,
+      toStatus: status,
+      actor: { userId: actorId },
+      remarks,
+    });
+    return row;
+  });
+  return project(updated);
+}
+
 /** Soft delete. Refused once anything has been raised against the PO. */
 export async function remove(id, actorId) {
   const po = await prisma.purchaseOrder.findFirst({ where: { id, deletedAt: null } });
@@ -1694,9 +2347,19 @@ export async function remove(id, actorId) {
     );
   }
 
-  await prisma.purchaseOrder.update({
-    where: { id },
-    data: { deletedAt: new Date(), deletedById: actorId },
+  await prisma.$transaction(async (tx) => {
+    await tx.purchaseOrder.update({
+      where: { id },
+      data: { deletedAt: new Date(), deletedById: actorId },
+    });
+    // The last live line takes its document with it.
+    const left = await tx.purchaseOrder.count({ where: { headerId: po.headerId, deletedAt: null } });
+    if (left === 0) {
+      await tx.purchaseOrderHeader.update({
+        where: { id: po.headerId },
+        data: { deletedAt: new Date(), deletedById: actorId },
+      });
+    }
   });
   return { deleted: true };
 }
@@ -1821,6 +2484,27 @@ export async function preview(input) {
     requirement: {
       qty: requirement.requirement ? requirement.requirement.toFixed(4) : null,
       uom: requirement.uom ?? null,
+      /**
+       * THE BOM AVERAGE PER PIECE - the figure the requirement is computed
+       * FROM, not only the product of it.
+       *
+       * `requirementFor()` has always returned it and this payload dropped it,
+       * so a buyer saw the total a style requires with no sight of the average
+       * behind it. For fabric that average is the Style Master's own "Avg
+       * Fabric Utilization / Pc"; for an accessory it is the matching BOM
+       * line's. Both arrive through the one calculation, which is why an
+       * accessory purchase order showed no average either - nothing did.
+       */
+      perPiece: requirement.perPiece ? requirement.perPiece.toFixed(4) : null,
+      /** The order quantity the average was multiplied by, for the arithmetic. */
+      orderQty: requirement.qty ? requirement.qty.toFixed(4) : null,
+      /** Declared on the BOM line, and already inside `qty` above. */
+      wastagePct: requirement.wastagePct ? requirement.wastagePct.toFixed(6) : null,
+      wastagePctDisplay: requirement.wastagePct
+        ? requirement.wastagePct.mul(100).toDecimalPlaces(2).toFixed(2)
+        : null,
+      /** Null where the Style Master header is the source, which has no line. */
+      bomLineNo: requirement.bomLineNo ?? null,
       basis: requirement.basis,
       reason: requirement.reason ?? null,
       /** An AS_PER_STYLE order cannot be saved while this is false. */
@@ -1856,6 +2540,9 @@ export async function printView(id) {
     documentTitle: 'PURCHASE ORDER',
     poId: po.poId,
     poDate: po.poDate,
+    // Kept on the header; a single-line PO printed on its own still states them.
+    deliveryDate: po.header?.deliveryDate ?? null,
+    paymentTerms: po.header?.paymentTerms ?? null,
     orderMode: po.orderMode,
     status: po.status,
     approvalStatus: po.approvalStatus,
@@ -1881,8 +2568,9 @@ export async function printView(id) {
       item: po.item,
       subCategory: po.subCategory,
       accessoriesItem: po.accessoriesItem,
-      accessoryType: po.accessoryType,
-      description: [po.item, po.subCategory, po.accessoriesItem, po.accessoryType, po.content, po.gsm, po.count, po.colorCode]
+      size: po.size,
+      description: [po.item, po.subCategory, po.accessoriesItem,
+        po.size ? `Size ${po.size}` : null, po.content, po.gsm, po.count, po.colorCode]
         .filter(Boolean)
         .join(' / '),
       hsnCode: po.hsnCode,
@@ -1904,6 +2592,8 @@ export async function printView(id) {
       orderNo: po.order?.orderNo ?? null,
       buyerName: po.order?.buyer?.buyerName ?? null,
       styleNo: po.style?.styleNo ?? po.order?.style?.styleNo ?? null,
+      /** One line, so one container: it never has to drop into the row. */
+      containerNo: po.containerNo ?? null,
       quotationNo: po.quotation?.quotationNo ?? null,
       chain: traceability(po).chain,
     },
@@ -1914,7 +2604,9 @@ export async function printView(id) {
       decidedAt: po.decidedAt,
       rejectionReason: po.rejectionReason,
     },
-    remarks: po.remarks,
+    // A PO raised on the multi-line form keeps its remarks on the header, one
+    // raised on the single form keeps them on the line: print whichever exist.
+    remarks: joinRemarks(po.header?.remarks, po.remarks),
     printedAt: new Date().toISOString(),
   };
 }
@@ -1976,6 +2668,35 @@ function indianWords(n) {
   return parts.join(' ');
 }
 
+/**
+ * Adds a stationery article to L_StationeryItem from the PO screen, so whoever
+ * raises the PO can buy something new without holding MASTER_LIST.EDIT.
+ *
+ * Idempotent: an article already listed (in any letter case) is returned as it
+ * is spelt there, and one withdrawn earlier is brought back - two spellings of
+ * "Pen" would become two stock items with two balances.
+ */
+export async function addStationeryItem({ value }, actorId) {
+  const list = await prisma.masterList.findFirst({ where: { code: 'StationeryItem', deletedAt: null } });
+  if (!list) throw ApiError.notFound('Master list "StationeryItem"');
+
+  const name = value.trim();
+  // Every spelling, live or withdrawn: a live one must win, or a withdrawn
+  // "pen" could be revived beside an active "Pen".
+  const matches = await prisma.masterListValue.findMany({
+    where: { listId: list.id, value: { equals: name, mode: 'insensitive' } },
+  });
+  const existing = matches.find((m) => !m.deletedAt) ?? matches[0];
+
+  if (existing && !existing.deletedAt) {
+    if (!existing.isActive) await masterLists.setValueActive(existing.id, true, actorId);
+    return { item: STATIONERY_ITEM, value: existing.value, created: false };
+  }
+
+  const row = await masterLists.addValue(list.id, { value: existing?.value ?? name }, actorId);
+  return { item: STATIONERY_ITEM, value: row.value, created: true };
+}
+
 /** Approved-PO dropdown for the Gate Pass and GRN modules. */
 export async function options({ vendorId, orderId, approvedOnly, openOnly } = {}) {
   const rows = await prisma.purchaseOrder.findMany({
@@ -1995,7 +2716,7 @@ export async function options({ vendorId, orderId, approvedOnly, openOnly } = {}
       item: true,
       subCategory: true,
       accessoriesItem: true,
-      accessoryType: true,
+      size: true,
       uom: true,
       orderQty: true,
       receivedQty: true,
@@ -2011,7 +2732,10 @@ export async function options({ vendorId, orderId, approvedOnly, openOnly } = {}
       approvalStatus: true,
       address: true,
       vendor: { select: { id: true, vendorName: true, vendorCode: true, address: true } },
-      order: { select: { id: true, orderNo: true } },
+      // The buyer too, so a dropdown can say who the goods are for.
+      order: { select: { id: true, orderNo: true, buyer: { select: { buyerName: true, buyerCode: true } } } },
+      // The multi-line PO the line belongs to, so a dropdown can say "PO-003".
+      header: { select: { poNo: true } },
     },
   });
 

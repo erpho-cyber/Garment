@@ -6,12 +6,16 @@ import { idParam } from '../validators/common.validator.js';
 import {
   approvePoSchema,
   createPoSchema,
+  closePoSchema,
+  createPoDocumentSchema,
+  documentAddressSchema,
   poListQuery,
   poOptionsQuery,
   previewPoSchema,
   rejectPoSchema,
   reopenPoSchema,
   setPoStatusSchema,
+  stationeryItemSchema,
   updatePoSchema,
 } from '../validators/purchaseOrder.validator.js';
 
@@ -28,7 +32,56 @@ router.post(
   c.preview,
 );
 
+/**
+ * Adds a stationery article to L_StationeryItem. Behind the PO / quotation
+ * CREATE permissions rather than MASTER_LIST.EDIT: whoever raises the document
+ * is who knows the office needs something new, and the list is not a rule
+ * anything is judged by.
+ */
+router.post(
+  '/stationery-items',
+  can('PURCHASE_ORDER.CREATE', 'VENDOR_QUOTATION.CREATE'),
+  validate({ body: stationeryItemSchema }),
+  c.addStationeryItem,
+);
+
 router.get('/', can('PURCHASE_ORDER.VIEW'), validate({ query: poListQuery }), c.list);
+
+// ---------------------------------------------------------------------------
+//  MULTI-LINE: the PO as the vendor receives it. Before '/:id'.
+// ---------------------------------------------------------------------------
+router.get('/documents', can('PURCHASE_ORDER.VIEW'), validate({ query: poListQuery }), c.listDocuments);
+router.post(
+  '/documents',
+  can('PURCHASE_ORDER.CREATE'),
+  validate({ body: createPoDocumentSchema }),
+  c.createDocument,
+);
+router.get('/documents/:id', can('PURCHASE_ORDER.VIEW'), validate({ params: idParam }), c.getDocument);
+router.get(
+  '/documents/:id/print',
+  can('PURCHASE_ORDER.EXPORT'),
+  validate({ params: idParam }),
+  c.printDocument,
+);
+router.patch(
+  '/documents/:id/address',
+  can('PURCHASE_ORDER.EDIT'),
+  validate({ params: idParam, body: documentAddressSchema }),
+  c.setDocumentAddress,
+);
+router.post(
+  '/documents/:id/approve',
+  can('PURCHASE_ORDER.APPROVE'),
+  validate({ params: idParam, body: approvePoSchema }),
+  c.approveDocument,
+);
+router.post(
+  '/documents/:id/reject',
+  can('PURCHASE_ORDER.APPROVE'),
+  validate({ params: idParam, body: rejectPoSchema }),
+  c.rejectDocument,
+);
 router.post('/', can('PURCHASE_ORDER.CREATE'), validate({ body: createPoSchema }), c.create);
 
 router.get('/:id', can('PURCHASE_ORDER.VIEW'), validate({ params: idParam }), c.get);
@@ -47,6 +100,14 @@ router.patch(
   c.update,
 );
 router.delete('/:id', can('PURCHASE_ORDER.DELETE'), validate({ params: idParam }), c.remove);
+
+/** The rest of a line is not coming: close it at what arrived. */
+router.post(
+  '/:id/close',
+  can('PURCHASE_ORDER.EDIT'),
+  validate({ params: idParam, body: closePoSchema }),
+  c.closeShort,
+);
 
 /** The fulfilment status - about goods, so it belongs to whoever edits the PO. */
 router.patch(

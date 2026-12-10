@@ -2,15 +2,17 @@
 //  SHEKHAWATI IMPEX ERP - DATABASE SCHEMA
 //  Phase 0 - Foundation
 //
-//  Scope of the application (fixed):
+//  Scope of the application:
 //    Masters -> Buyer Order -> Planning -> Vendor Quotation -> Quotation
 //    Approval -> Purchase Order -> PO Approval -> Gate Pass -> GRN ->
 //    Inventory -> Fabric Issue -> Dyeing -> Printing -> Fabric Scrutiny ->
-//    Plan Approval -> Cutting Issue.
+//    Plan Approval -> Cutting Issue -> Stitching (with Hourly Monitoring,
+//    and printing after stitching) -> Ironing.
 //
-//  The application ENDS at Cutting Issue. No table in this schema models
-//  Stitching Record, Hourly Monitoring, QC Size, QC Defects, Internal Quality
-//  Check, Internal/Final Checker Report, Finished Checker, External Secondary
+//  Production Phase 2 added Stitching Record and Hourly Monitoring; Ironing
+//  followed, with pieces rejected there held as pending rejects. No table
+//  in this schema yet models QC Size, QC Defects, Internal Quality Check,
+//  Internal/Final Checker Report, Finished Checker, External Secondary
 //  Checking, Alter Report, Spot Rectification-Scrap, Rejected, Packing,
 //  Needle Checking, Dispatch or Reconciliation Report.
 //
@@ -26,7 +28,10 @@
 // ===========================================================================
 
 generator client {
-  provider = "prisma-client-js"
+  provider      = "prisma-client-js"
+  /// `native` for local development; `debian-openssl-3.0.x` for the Azure
+  /// App Service Node 20 Linux image the CI artifact runs on.
+  binaryTargets = ["native", "debian-openssl-3.0.x"]
 }
 
 datasource db {
@@ -48,6 +53,10 @@ enum StatusGeneral {
   COMPLETED
   ON_HOLD
   CANCELLED
+  /// Phase 6 - a buyer order only, set by Dispatch: some of the order has
+  /// left in a container, or all of it has. Never chosen on a screen.
+  PARTIALLY_SHIPPED
+  SHIPPED
 }
 
 /// Master Lists!StatusApproval - Pending / Approved / Rejected
@@ -124,15 +133,12 @@ enum IssuePurpose {
 }
 
 /// Master Lists!GRNPurpose - Raw Material / Dyeing / Printing / Job Work Return / Accessories
-/// (+ Stationery, which the workbook does not have)
 enum GrnPurpose {
   RAW_MATERIAL
   DYEING
   PRINTING
   JOB_WORK_RETURN
   ACCESSORIES
-  /// Office supplies bought on a PO - see ItemCategory.STATIONERY.
-  STATIONERY
 }
 
 /// Master Lists!PlanDept - Cutting / Stitching / Shipping / Packing
@@ -175,8 +181,7 @@ enum PlanType {
   SHIPPING
 }
 
-/// C2 - the categories every purchased item belongs to, exactly one each.
-/// (Three at C2; STATIONERY was added later for office supplies.)
+/// C2 - the three categories every purchased item belongs to, exactly one each.
 ///
 /// DELIBERATELY NARROWER THAN L_ItemCategory, which carries eight open values
 /// (Fabric, Accessories, Handle, Zipper, Label, Thread, Button, Packaging
@@ -188,8 +193,7 @@ enum ItemCategory {
   FABRIC
   ACCESSORIES
   PACKAGING
-  /// Office supplies - pens, registers, paper. Nothing that goes into a bag,
-  /// so kept out of the accessories stock and its 1% ceiling.
+  /// Office consumables - pens, registers, paper. Always bought BULK.
   STATIONERY
 }
 
@@ -236,6 +240,32 @@ enum RollStage {
   ISSUED_TO_CUTTING
   CONSUMED
   REJECTED
+}
+
+/// Inward inspection of a fabric roll, done in the store after the GRN.
+///
+/// A record of what the inspector found, not a gate: a PENDING or FAILED roll
+/// can still be issued. A FAILED roll that should not be used goes to a Fabric
+/// Scrutiny, where the Director decides - this status never holds a roll.
+///
+/// NULL on a roll (not one of these values) means inspection was never asked
+/// of it: opening stock, remnants, and rolls received before this existed.
+enum InspectionStatus {
+  PENDING
+  PASSED
+  FAILED
+}
+
+/// The sample check on a lot of cut pieces, before it may go to stitching.
+///
+/// Unlike InspectionStatus this IS a gate: only PASSED pieces count as ready,
+/// and a Cutting Issue cannot send more than are ready. PASSED or FAILED is
+/// decided by the defect rate against the limit (domain/cutCheck.js), never
+/// picked by the checker.
+enum CutCheckStatus {
+  PENDING
+  PASSED
+  FAILED
 }
 
 /// The explicit workflow position of an approvable document.
@@ -345,6 +375,13 @@ enum DocumentType {
   /// the same counter table as every other number, inside the GRN
   /// transaction, so a rolled-back receipt never burns an item code.
   INVENTORY_ITEM
+  /// Stock that was already on the rack when this system started. Fabric can
+  /// otherwise only enter through a GRN against a purchase order, which is
+  /// right for everything bought from now on and useless for what was already
+  /// here: there is no order for it, and inventing one would record a receipt
+  /// against a vendor who never sent it. A ledger row saying OPENING_BALANCE
+  /// is honest about what it is, and separable from everything bought since.
+  OPENING_BALANCE
   FABRIC_ISSUE
   DYE_ISSUE
   DYEING_RECEIPT
@@ -364,6 +401,10 @@ enum DocumentType {
   /// posted. Numbered GRV-0001 and approved by somebody other than whoever
   /// raised it. See model GrnReversal.
   GRN_REVERSAL
+  /// The FOB cost sheet of a style - CS-0001. See model StyleCostSheet.
+  COST_SHEET
+  /// Phase 6 - one container leaving. DSP-0001.
+  DISPATCH
 }
 
 // ===========================================================================
@@ -387,6 +428,21 @@ model User {
 
   roles    UserRole[]
   sessions UserSession[]
+
+  /// Where this person wants to be told about work waiting for them. In-app
+  /// notifications always happen; these only add channels.
+  notifyByEmail      Boolean @default(true) @map("notify_by_email")
+  notifyByWhatsapp   Boolean @default(false) @map("notify_by_whatsapp")
+  /// The evening summary of the day's work. Sent only to holders of
+  /// REPORT.SUMMARY; this is each person's own way to switch it off.
+  notifyDailySummary Boolean @default(true) @map("notify_daily_summary")
+  /// International format, digits only after the plus - "919876543210".
+  whatsappNumber     String? @map("whatsapp_number") @db.VarChar(20)
+
+  notifications Notification[]
+
+  /// Phase 3 - Inline QC entries whose defects this person was told to act on.
+  inlineQcAssigned InlineQcEntry[] @relation("InlineQcInformTo")
 
   createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
   createdById String?   @map("created_by_id") @db.Uuid
@@ -1040,6 +1096,10 @@ model BuyerAddress {
 model Vendor {
   id String @id @default(uuid()) @db.Uuid
 
+  purchaseOrderHeaders   PurchaseOrderHeader[]
+  vendorQuotationHeaders VendorQuotationHeader[]
+  grnHeaders             GrnHeader[]
+
   /// Excel: "Vendor Code" (Auto) - VEN-001
   vendorCode     String       @unique @map("vendor_code") @db.VarChar(20)
   /// Excel: "Vendor Name" (Manual)
@@ -1079,17 +1139,19 @@ model Vendor {
   /// Pin code kept here because the "Dye issue" sheet prints it per vendor.
   pinCode String? @map("pin_code") @db.VarChar(12)
 
-  quotations     VendorQuotation[]
-  purchaseOrders PurchaseOrder[]
-  gatePasses     GatePass[]
-  grns           Grn[]
-  fabricRolls    FabricRoll[]
-  fabricIssues   FabricIssue[]
-  dyeIssues      DyeIssue[]
-  printings      Printing[]
+  quotations        VendorQuotation[]
+  purchaseOrders    PurchaseOrder[]
+  gatePasses        GatePass[]
+  grns              Grn[]
+  fabricRolls       FabricRoll[]
+  fabricIssues      FabricIssue[]
+  dyeIssues         DyeIssue[]
+  printings         Printing[]
+  /// Phase 4 - the inspections this agency carried out (category External QC).
+  externalQcEntries ExternalQcEntry[]
   /// C3 - vendor-specific shrinkage tolerances, where this job worker has been
   /// held to a number of its own.
-  shrinkageRules ShrinkageRule[]
+  shrinkageRules    ShrinkageRule[]
 
   createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
   createdById String?   @map("created_by_id") @db.Uuid
@@ -1122,11 +1184,25 @@ model Employee {
   /// Excel: "Status" (Dropdown -> Active/Inactive)
   status      StatusActive @default(ACTIVE)
 
-  users             User[]
-  fabricIssues      FabricIssue[]
-  scrutinyChecks    FabricScrutiny[]
-  gatePasses        GatePass[]
-  cutPiecesReceipts CutPiecesReceipt[]
+  users                  User[]
+  fabricIssues           FabricIssue[]
+  scrutinyChecks         FabricScrutiny[]
+  gatePasses             GatePass[]
+  cutPiecesReceipts      CutPiecesReceipt[]
+  /// Phase 2 - the tailor's hourly counts.
+  hourlyEntries          HourlyMonitoringEntry[]
+  /// Ironing - the pieces this ironer pressed.
+  ironingEntries         IroningEntry[]
+  /// Phase 4 - the faulty pieces External QC traced to this checker's code.
+  externalQcCheckerLines ExternalQcCheckerLine[]
+  /// Phase 4 - the pieces this person altered or cleaned in the Alteration Unit.
+  alterationEntries      AlterationEntry[]
+  /// Phase 3 - Inline QC checks taken on this tailor's work.
+  inlineQcEntries        InlineQcEntry[]
+  /// Phase 5 - the final QC sheets this checker kept.
+  internalQualityChecks  InternalQualityCheck[]
+  finalCheckerReports    FinalCheckerReport[]
+  finishedCheckerRecords FinishedCheckerRecord[]
 
   createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
   createdById String?   @map("created_by_id") @db.Uuid
@@ -1188,6 +1264,16 @@ model Style {
   /// Nullable: most styles arrive without it, and 0 cartons of a bag is not a
   /// specification anybody means, so the column is > 0 or absent.
   qtyPerCarton              Int?         @map("qty_per_carton")
+  /// Phase 6 - how the style is packed: bags (one piece each) to a packet,
+  /// and packets to a carton. 10 and 10 unless the style says otherwise, so a
+  /// carton is 100 pieces. Packing fills its pcs per box from them, and Needle
+  /// Checking and Packing show each carton as packets and bags.
+  bagsPerPacket             Int          @default(10) @map("bags_per_packet")
+  packetsPerCarton          Int          @default(10) @map("packets_per_carton")
+  /// Phase 2 - pieces ONE tailor is expected to stitch in one hour on this
+  /// style. Hourly Monitoring paints a slot red when it comes in under this.
+  /// Optional: a style with no target is simply never highlighted.
+  hourlyTarget              Decimal?     @map("hourly_target") @db.Decimal(10, 2)
   /// Excel: "Image Ref" (Manual) - e.g. IMG/TR0751008.jpg
   imageRef                  String?      @map("image_ref") @db.VarChar(200)
   /// Excel: "Status" (Dropdown -> Active/Inactive)
@@ -1195,22 +1281,82 @@ model Style {
   /// Excel: "Remarks" (Text)
   remarks                   String?      @db.Text
 
-  bomLines        StyleBomLine[]
-  orders          BuyerOrder[]
-  fabricIssues    FabricIssue[]
-  printings       Printing[]
-  scrutinies      FabricScrutiny[]
-  cuttingIssues   CuttingIssue[]
-  purchaseOrders  PurchaseOrder[]
+  // --- THE SPEC SHEET --------------------------------------------------------
+  //
+  //  What the buyer's tech pack says the finished bag IS. Until now these lived
+  //  in Remarks ("40x38x10 cm, 60 cm handle drop, zip closure"), where nothing
+  //  could print them on a cutting challan or check them against a sample.
+  //
+  //  All optional: a style is registered before the tech pack is final, and a
+  //  blank is honest where an invented number is not. Every measurement is in
+  //  `dimensionUom`, stated once, so a style measured in inches is not silently
+  //  read as centimetres.
+
+  /// L x W x H of the finished bag, and the gusset (the side panel's width).
+  bagLength      Decimal? @map("bag_length") @db.Decimal(10, 2)
+  bagWidth       Decimal? @map("bag_width") @db.Decimal(10, 2)
+  bagHeight      Decimal? @map("bag_height") @db.Decimal(10, 2)
+  gussetWidth    Decimal? @map("gusset_width") @db.Decimal(10, 2)
+  /// Top of the bag to the top of the handle, when the handle is held up.
+  handleDrop     Decimal? @map("handle_drop") @db.Decimal(10, 2)
+  /// Full length of a shoulder / cross-body strap, where the style has one.
+  strapLength    Decimal? @map("strap_length") @db.Decimal(10, 2)
+  /// The unit every measurement above is in: "cm" or "inch".
+  dimensionUom   String   @default("cm") @map("dimension_uom") @db.VarChar(10)
+  /// L_Closure - Zip, Magnetic Snap, Drawstring, Open Top ...
+  closure        String?  @db.VarChar(60)
+  /// L_Lining - Unlined, Cotton, Polyester, PU Coated ...
+  lining         String?  @db.VarChar(60)
+  /// Where the print goes, in the tech pack's words - "Front centre, 25 cm
+  /// below top edge, 20x20 cm".
+  printPlacement String?  @map("print_placement") @db.Text
+  /// The artwork revision this style is currently made to - "v3", "AW-0415 R2".
+  /// Printed on the cutting challan so a unit never prints last month's file.
+  artworkVersion String?  @map("artwork_version") @db.VarChar(40)
+
+  /// The panels one finished bag is cut into. See StyleComponent.
+  components StyleComponent[]
+
+  bomLines                StyleBomLine[]
+  /// FOB cost sheets, one per version. See model StyleCostSheet.
+  costSheets              StyleCostSheet[]
+  orders                  BuyerOrder[]
+  fabricIssues            FabricIssue[]
+  printings               Printing[]
+  scrutinies              FabricScrutiny[]
+  cuttingIssues           CuttingIssue[]
+  purchaseOrders          PurchaseOrder[]
   /// C5 - cutting requirements raised for this style.
-  cuttingChallans CuttingChallan[]
+  cuttingChallans         CuttingChallan[]
   /// C7 - plan approval versions raised style-number-wise.
-  planApprovals   PlanApproval[]
+  planApprovals           PlanApproval[]
   /// C12 - raw material plans priced off this style's BOM.
-  materialPlans   MaterialPlan[]
+  materialPlans           MaterialPlan[]
   /// C13 - the order lines that buy this style.
-  orderLines      BuyerOrderLine[]
-  plannings       Planning[]
+  orderLines              BuyerOrderLine[]
+  plannings               Planning[]
+  /// Phase 2 - stitching output and hourly counts on this style.
+  stitchingRecords        StitchingRecord[]
+  hourlyEntries           HourlyMonitoringEntry[]
+  ironingEntries          IroningEntry[]
+  pendingRejects          PendingReject[]
+  /// Phase 4 - External QC, the Alteration Unit and the Rejected Register.
+  externalQcEntries       ExternalQcEntry[]
+  alterationReceipts      AlterationReceipt[]
+  alterationEntries       AlterationEntry[]
+  /// Phase 3 - Inline QC checks taken on the stitching line.
+  inlineQcEntries         InlineQcEntry[]
+  rejectedRegisterEntries RejectedRegisterEntry[]
+  /// Phase 5 - final QC, spot rectification and the reconciliation.
+  internalQualityChecks   InternalQualityCheck[]
+  finalCheckerReports     FinalCheckerReport[]
+  finishedCheckerRecords  FinishedCheckerRecord[]
+  spotRectifications      SpotRectification[]
+  reconciliationReports   ReconciliationReport[]
+  /// Phase 6 - needle checking, packing and dispatch.
+  needleCheckCartons      NeedleCheckCarton[]
+  packingEntries          PackingEntry[]
+  dispatchLines           DispatchLine[]
 
   createdAt         DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
   createdById       String?            @map("created_by_id") @db.Uuid
@@ -1247,6 +1393,9 @@ model StyleBomLine {
   subCategory     String? @map("sub_category") @db.VarChar(60)
   /// L_AccessoriesItem when itemCategory = Accessories ("Cotton Handle")
   accessoriesItem String? @map("accessories_item") @db.VarChar(80)
+  /// Retired: no longer read or written. Kept so the values entered before
+  /// it was retired stay in the database.
+  accessoryType   String? @map("accessory_type") @db.VarChar(120)
   /// Free description as it should print on the PO
   description     String? @db.VarChar(200)
   /// L_ColorCode
@@ -1324,6 +1473,79 @@ model StyleBomLine {
   @@map("style_bom_lines")
 }
 
+/// What kind of panel a style component is. Closed, because two rules read it:
+/// handles are counted separately on the cut-pieces receipt and the cutting
+/// issue, and everything else is a panel. The component's own wording lives in
+/// `name` beside it.
+enum StyleComponentType {
+  FRONT_PANEL
+  BACK_PANEL
+  GUSSET
+  BASE
+  HANDLE
+  STRAP
+  POCKET
+  FLAP
+  LINING
+  OTHER
+}
+
+/// ONE PANEL OF THE BAG, AND HOW MANY OF IT ONE BAG NEEDS.
+///
+/// ---------------------------------------------------------------------------
+///  WHY THIS TABLE EXISTS
+///
+///  The cutting floor does not cut "bags", it cuts panels: a tote is a front,
+///  a back, a gusset and two handles - five pieces of cloth for one bag. The
+///  count of those pieces was TYPED on every cut-pieces receipt and cutting
+///  issue ("handles received: 2,000"), which is the product of two numbers the
+///  office already knows - bags cut, and handles per bag - worked out in
+///  somebody's head each time.
+///
+///  This is the second of those numbers, held once on the style. The receipt
+///  and the cutting issue multiply by it, and freeze what they multiplied by,
+///  so a style whose panel list is corrected next month does not change what an
+///  old receipt says was counted.
+///
+///  NOT THE BOM. The BOM says what MATERIAL one bag consumes; this says what
+///  SHAPES are cut from it. `bomLineNo` links a panel to the material it is cut
+///  from where that is worth saying (a lining panel from the lining cloth), and
+///  is optional because on most totes every panel is the shell fabric.
+/// ---------------------------------------------------------------------------
+model StyleComponent {
+  id      String @id @default(uuid()) @db.Uuid
+  styleId String @map("style_id") @db.Uuid
+  style   Style  @relation(fields: [styleId], references: [id], onDelete: Cascade)
+
+  lineNo Int @map("line_no")
+
+  componentType StyleComponentType @map("component_type")
+  /// L_StyleComponent, or the tech pack's own name - "Front panel", "Inner
+  /// zip pocket".
+  name          String             @db.VarChar(80)
+  /// How many of this panel one finished bag needs. Two handles, one front.
+  piecesPerBag  Int                @map("pieces_per_bag")
+
+  /// The panel's cut size, in the style's `dimensionUom`. Optional - the
+  /// marker is often made before anybody writes these down.
+  cutLength Decimal? @map("cut_length") @db.Decimal(10, 2)
+  cutWidth  Decimal? @map("cut_width") @db.Decimal(10, 2)
+
+  /// The Style BOM line (by line number) this panel is cut from, where it is
+  /// not simply the shell fabric.
+  bomLineNo Int?    @map("bom_line_no")
+  remarks   String? @db.Text
+
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?  @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  @@unique([styleId, lineNo])
+  @@index([styleId])
+  @@map("style_components")
+}
+
 // ===========================================================================
 //  4. BUYER ORDER
 // ===========================================================================
@@ -1388,12 +1610,53 @@ model BuyerOrder {
   currency          String?       @db.VarChar(10)
   /// Excel: "Ship Mode" (Dropdown -> L_ShipMode)
   shipMode          String?       @map("ship_mode") @db.VarChar(40)
+  /// Excel: "Container No" (Manual) - the container this order ships in.
+  ///
+  /// FREE TEXT, as everywhere else it appears in this schema. It was a
+  /// dropdown on the planning documents and became free text for the reason
+  /// set out in planning.service.js: a container number belongs to ONE
+  /// shipment and is never used again, so a master of them could only grow
+  /// into thousands of dead entries with the one needed today missing.
+  ///
+  /// Recorded here so the number can be held against the ORDER, which is
+  /// where it is agreed. The planning chain - Planning -> Plan Approval ->
+  /// Cutting Challan -> Cutting Issue - still carries and types its own: this
+  /// column does not feed it, and nothing downstream is made to match it.
+  containerNo       String?       @map("container_no") @db.VarChar(40)
   /// Excel: "Size Group" (Manual -> L_SizeGroup)
   sizeGroup         String?       @map("size_group") @db.VarChar(40)
   /// Excel: "Status" (Auto -> L_StatusGeneral)
   status            StatusGeneral @default(PENDING)
   /// Excel: "Remarks" (Manual)
   remarks           String?       @db.Text
+
+  // --- COMMERCIAL TERMS ------------------------------------------------------
+  //
+  //  What the buyer is paying, and against which of THEIR documents. None of
+  //  these is structural: a price agreed late or corrected after a revised PO
+  //  does not change what gets cut or bought, so these stay editable while
+  //  the order is alive (see buyerOrder.service.js setPricing()).
+
+  /// The buyer's own purchase order number and date - what their invoice
+  /// matching and every shipping document quotes back. `orderNo` is OURS.
+  buyerPoNo     String?   @map("buyer_po_no") @db.VarChar(60)
+  buyerPoDate   DateTime? @map("buyer_po_date") @db.Date
+  /// The date the goods must leave the factory. Earlier than the buyer's
+  /// delivery date by the transit time; the one the floor is planned to.
+  exFactoryDate DateTime? @map("ex_factory_date") @db.Date
+  /// Incoterm the price is quoted on - FOB, CIF, EXW. Defaults from the buyer.
+  priceTerms    String?   @map("price_terms") @db.VarChar(150)
+  /// Defaults from the buyer - "30 days from B/L", "LC at sight".
+  paymentTerms  String?   @map("payment_terms") @db.VarChar(150)
+  /// Rupees per one unit of `currency`, as booked for this order. Null for an
+  /// INR order or one whose rate is not fixed yet; nothing guesses it.
+  exchangeRate  Decimal?  @map("exchange_rate") @db.Decimal(18, 6)
+  /// SERVER-CALCULATED. Sum of the lines' `lineValue`, in the order currency.
+  /// Null while any line is still unpriced - a partial total would read as
+  /// the order's value and be wrong.
+  orderValue    Decimal?  @map("order_value") @db.Decimal(18, 2)
+  /// SERVER-CALCULATED. orderValue x exchangeRate. Null unless both exist.
+  orderValueInr Decimal?  @map("order_value_inr") @db.Decimal(18, 2)
 
   /// C5 - cutting requirements raised against this order.
   cuttingChallans CuttingChallan[]
@@ -1440,22 +1703,47 @@ model BuyerOrder {
 
   /// C13 - the styles this order is for, and how many pieces of each.
   /// THE AUTHORITY on what the order contains.
-  lines           BuyerOrderLine[]
-  plannings       Planning[]
-  quotations      VendorQuotation[]
-  purchaseOrders  PurchaseOrder[]
-  stockLedger     StockLedger[]
-  excessApprovals ExcessApproval[]
-  fabricIssues    FabricIssue[]
-  dyeIssues       DyeIssue[]
-  printings       Printing[]
-  scrutinies      FabricScrutiny[]
-  planApprovals   PlanApproval[]
-  cuttingIssues   CuttingIssue[]
+  lines                   BuyerOrderLine[]
+  plannings               Planning[]
+  quotations              VendorQuotation[]
+  purchaseOrders          PurchaseOrder[]
+  stockLedger             StockLedger[]
+  excessApprovals         ExcessApproval[]
+  fabricIssues            FabricIssue[]
+  dyeIssues               DyeIssue[]
+  printings               Printing[]
+  scrutinies              FabricScrutiny[]
+  planApprovals           PlanApproval[]
+  cuttingIssues           CuttingIssue[]
+  /// Phase 2 - stitching output and hourly counts against this order.
+  stitchingRecords        StitchingRecord[]
+  hourlyEntries           HourlyMonitoringEntry[]
+  ironingEntries          IroningEntry[]
+  pendingRejects          PendingReject[]
+  /// Phase 4 - External QC, the Alteration Unit and the Rejected Register.
+  externalQcEntries       ExternalQcEntry[]
+  alterationReceipts      AlterationReceipt[]
+  alterationEntries       AlterationEntry[]
+  /// Phase 3 - Inline QC checks taken on the stitching line.
+  inlineQcEntries         InlineQcEntry[]
+  rejectedRegisterEntries RejectedRegisterEntry[]
+  /// Phase 5 - final QC, spot rectification and the reconciliation.
+  internalQualityChecks   InternalQualityCheck[]
+  finalCheckerReports     FinalCheckerReport[]
+  finishedCheckerRecords  FinishedCheckerRecord[]
+  spotRectifications      SpotRectification[]
+  reconciliationReports   ReconciliationReport[]
+  /// Phase 6 - needle checking, packing and dispatch.
+  needleCheckCartons      NeedleCheckCarton[]
+  packingEntries          PackingEntry[]
+  dispatches              Dispatch[]
+  dispatchLines           DispatchLine[]
   /// C12 - the raw material plans raised against this order.
-  materialPlans   MaterialPlan[]
+  materialPlans           MaterialPlan[]
   /// C9 - the buyer's measurement sheets, held rather than referred to.
-  attachments     BuyerOrderAttachment[]
+  attachments             BuyerOrderAttachment[]
+  /// Cost sheets priced for this particular order, if any.
+  costSheets              StyleCostSheet[]
 
   createdAt         DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
   createdById       String?            @map("created_by_id") @db.Uuid
@@ -1471,6 +1759,9 @@ model BuyerOrder {
   @@index([excessApprovalStatus])
   @@index([orderDate])
   @@index([buyerDeliveryDate])
+  @@index([exFactoryDate])
+  @@index([buyerPoNo])
+  @@index([containerNo])
   @@index([deletedAt])
   @@map("buyer_orders")
 }
@@ -1734,6 +2025,12 @@ model BuyerOrderLine {
   /// This is the per-style ceiling every requirement is computed against.
   effectiveQty Decimal @map("effective_qty") @db.Decimal(18, 4)
 
+  /// Selling price per piece, in the order's currency. Typed.
+  unitPrice Decimal? @map("unit_price") @db.Decimal(18, 4)
+  /// SERVER-CALCULATED. orderQty x unitPrice - the ORDERED pieces, never the
+  /// excess: the buyer pays for what they asked for, not for our allowance.
+  lineValue Decimal? @map("line_value") @db.Decimal(18, 2)
+
   remarks String? @db.Text
 
   createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
@@ -1859,7 +2156,8 @@ model VendorQuotation {
   /// quotation can be converted into a PO without re-keying.
   subCategory         String?        @map("sub_category") @db.VarChar(60)
   accessoriesItem     String?        @map("accessories_item") @db.VarChar(80)
-  /// Free-text type of the accessory - for a Button, "4-hole horn, 18L"
+  /// Retired: no longer read or written. Kept so the values entered before
+  /// it was retired stay in the database.
   accessoryType       String?        @map("accessory_type") @db.VarChar(120)
   /// Excel: "Vendor Name" (Dropdown -> Vendor Master)
   vendorId            String         @map("vendor_id") @db.Uuid
@@ -1883,6 +2181,12 @@ model VendorQuotation {
   /// field, the same as every other decision in this system.
   rejectionReason     String?        @map("rejection_reason") @db.Text
 
+  /// MULTI-LINE: the vendor's quote document this row is one item of. Every
+  /// quotation has one - a single-item quote is a document with one line.
+  headerId String                @map("header_id") @db.Uuid
+  header   VendorQuotationHeader @relation(fields: [headerId], references: [id], onDelete: Restrict)
+  lineNo   Int                   @default(1) @map("line_no")
+
   /// Order this quotation was raised for. The workbook records it in Remarks
   /// ("For B9646IS"); made a real link so the pipeline stays traceable.
   orderId String?     @map("order_id") @db.Uuid
@@ -1904,6 +2208,8 @@ model VendorQuotation {
   deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
   deletedById String?   @map("deleted_by_id") @db.Uuid
 
+  @@unique([headerId, lineNo])
+  @@index([headerId])
   @@index([vendorId])
   @@index([orderId])
   @@index([authorisationStatus])
@@ -1918,9 +2224,20 @@ model VendorQuotation {
 
 /// EXCEL SHEET: "PO" - PO Format   (Role Acess - Procurement Dept (Manager))
 /// Sheet note above "PO ID": "Vendor initial + no"  =>  RF-001, MA-001.
-/// The workbook keeps one item per PO row, so the ERP keeps a PO flat too.
+///
+/// MULTI-LINE: A ROW OF THIS TABLE IS ONE LINE OF A PURCHASE ORDER. The
+/// document the vendor receives is PurchaseOrderHeader. Every per-item control
+/// built on this table - the frozen tolerances, the requirement ceiling, the
+/// cumulative receipts the GRN judges - is per item, which is why the row
+/// stays the line rather than being folded into a header. `poId` is the
+/// line's own reference: the header number for line 1 (RF-012), and
+/// "RF-012/2", "RF-012/3" for the rest.
 model PurchaseOrder {
   id String @id @default(uuid()) @db.Uuid
+
+  headerId String              @map("header_id") @db.Uuid
+  header   PurchaseOrderHeader @relation(fields: [headerId], references: [id], onDelete: Restrict)
+  lineNo   Int                 @default(1) @map("line_no")
 
   /// The explicit workflow position, shared by every approvable document in
   /// this system. See the DocumentState enum for the transition diagram.
@@ -1942,8 +2259,12 @@ model PurchaseOrder {
   /// Excel: "Accessories item" - sheet note: "it will appear only if they
   /// select accessory" (Dropdown -> L_AccessoriesItem)
   accessoriesItem String?       @map("accessories_item") @db.VarChar(80)
-  /// Free-text type of the accessory - for a Button, "4-hole horn, 18L"
+  /// Retired: no longer read or written. Kept so the values entered before
+  /// it was retired stay in the database.
   accessoryType   String?       @map("accessory_type") @db.VarChar(120)
+  /// Size as the vendor must supply it - "18L", "20 cm", "1.25 in", "12 x 16".
+  /// Free text: it prints on the PO and the vendor reads it as written.
+  size            String?       @db.Text
   /// Excel: "Excess Allowed" - sheet note "2-3%". Fraction (0.02 = 2%).
   /// Process Doc: accessories may be ordered only 1% over requirement.
   excessAllowed   Decimal       @default(0) @map("excess_allowed") @db.Decimal(9, 6)
@@ -1970,6 +2291,15 @@ model PurchaseOrder {
   colorCode       String?       @map("color_code") @db.VarChar(60)
   /// Excel: "Count" (Manual -> L_Count)
   count           String?       @db.VarChar(20)
+  /// Excel: "Container No" (Manual) - the shipment this material is bought
+  /// FOR, not one it travels in: an export order ships in a container and the
+  /// cloth and trims for it are ordered against that container, which is how
+  /// the planning documents downstream already key their allotments.
+  ///
+  /// Free text, as on BuyerOrder and the planning chain. Defaults from the
+  /// document header when a line does not name its own, exactly as `orderId`
+  /// does - a multi-item PO is usually for one container, but need not be.
+  containerNo     String?       @map("container_no") @db.VarChar(40)
   /// Excel: "Status" (Dropdown -> L_StatusGeneral)
   status          StatusGeneral @default(PENDING)
   /// Excel: "Remarks" (Text) - the workbook writes the order type and order no
@@ -2069,8 +2399,9 @@ model PurchaseOrder {
   /// Running receipt totals maintained by the GRN stage.
   receivedQty Decimal @default(0) @map("received_qty") @db.Decimal(18, 4)
 
-  gatePasses GatePass[]
-  grns       Grn[]
+  gatePasses    GatePass[]
+  gatePassLines GatePassLine[]
+  grns          Grn[]
 
   createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
   createdById String?   @map("created_by_id") @db.Uuid
@@ -2079,6 +2410,8 @@ model PurchaseOrder {
   deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
   deletedById String?   @map("deleted_by_id") @db.Uuid
 
+  @@unique([headerId, lineNo])
+  @@index([headerId])
   @@index([vendorId])
   @@index([orderId])
   @@index([quotationId])
@@ -2087,6 +2420,7 @@ model PurchaseOrder {
   @@index([poDate])
   @@index([orderMode])
   @@index([category])
+  @@index([containerNo])
   @@index([deletedAt])
   @@map("purchase_orders")
 }
@@ -2225,6 +2559,10 @@ model GatePass {
 
   grns Grn[]
 
+  /// The further PO or job-work lines the same delivery brought. The columns
+  /// above are line 1; these are lines 2 onwards. See GatePassLine.
+  extraLines GatePassLine[]
+
   createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
   createdById String?   @map("created_by_id") @db.Uuid
   updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
@@ -2244,6 +2582,49 @@ model GatePass {
   @@map("gate_passes")
 }
 
+/// ---------------------------------------------------------------------------
+///  ONE LORRY, SEVERAL LINES
+/// ---------------------------------------------------------------------------
+///
+///  A vendor's lorry often brings several lines of one PO at once - fabric,
+///  handles and buttons - and the gate writes ONE pass for it. The pass's own
+///  columns stay line 1, so every list, report and link that reads them is
+///  unchanged; each further line the delivery was allocated to is a row here,
+///  with the same quantities line 1 carries.
+///
+///  One GRN receives the whole delivery: each of its lines names this pass,
+///  and the receipt fills the received quantity of the line it booked.
+model GatePassLine {
+  id String @id @default(uuid()) @db.Uuid
+
+  gatePassId String   @map("gate_pass_id") @db.Uuid
+  gatePass   GatePass @relation(fields: [gatePassId], references: [id], onDelete: Cascade)
+  /// 2 onwards - line 1 is the pass itself.
+  lineNo     Int      @map("line_no")
+
+  /// As on the pass: the number as printed, and the document behind it.
+  linkedDocNo     String         @map("linked_doc_no") @db.VarChar(40)
+  purchaseOrderId String?        @map("purchase_order_id") @db.Uuid
+  purchaseOrder   PurchaseOrder? @relation(fields: [purchaseOrderId], references: [id], onDelete: SetNull)
+  dyeIssueId      String?        @map("dye_issue_id") @db.Uuid
+  dyeIssue        DyeIssue?      @relation(fields: [dyeIssueId], references: [id], onDelete: SetNull)
+
+  item         String   @db.VarChar(80)
+  qty          Decimal  @db.Decimal(18, 4)
+  uom          String   @db.VarChar(20)
+  receivedQty  Decimal? @map("received_qty") @db.Decimal(18, 4)
+  /// (qty - receivedQty) / qty, the pass's own formula and sign.
+  variationPct Decimal  @default(0) @map("variation_pct") @db.Decimal(9, 6)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([gatePassId, lineNo])
+  @@index([purchaseOrderId])
+  @@index([dyeIssueId])
+  @@map("gate_pass_lines")
+}
+
 // ===========================================================================
 //  9. GRN (GOODS RECEIPT NOTE)
 // ===========================================================================
@@ -2255,6 +2636,13 @@ model GatePass {
 /// more, and payment is made on the quantity actually received.
 model Grn {
   id String @id @default(uuid()) @db.Uuid
+
+  /// MULTI-LINE: the receipt document this row is one line of - one vendor
+  /// bill, one delivery. Each line receives against one PO line, keeps its
+  /// own rolls, ledger entries and tolerance judgement.
+  headerId String    @map("header_id") @db.Uuid
+  header   GrnHeader @relation(fields: [headerId], references: [id], onDelete: Restrict)
+  lineNo   Int       @default(1) @map("line_no")
 
   /// The explicit workflow position, shared by every approvable document in
   /// this system. See the DocumentState enum for the transition diagram.
@@ -2274,6 +2662,8 @@ model Grn {
   purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Restrict)
   /// Excel: "Bill No" (Manual) - vendor invoice / bill number
   billNo          String        @map("bill_no") @db.VarChar(60)
+  /// The vendor's tax invoice number (copied from the GRN header). Optional.
+  invoiceNo       String?       @map("invoice_no") @db.VarChar(60)
   /// Excel: "Roll No" (Manual) - printed roll reference for single-roll receipts.
   /// Individual rolls are created as FabricRoll records linked back to this GRN.
   rollNo          String?       @map("roll_no") @db.VarChar(40)
@@ -2399,6 +2789,8 @@ model Grn {
   deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
   deletedById String?   @map("deleted_by_id") @db.Uuid
 
+  @@unique([headerId, lineNo])
+  @@index([headerId])
   /// F-04 - ONE BILL PER PO, AMONG THE RECEIPTS THAT STILL STAND.
   ///
   /// This was a plain `@@unique([purchaseOrderId, billNo])`, which is the
@@ -2426,6 +2818,7 @@ model Grn {
   @@index([status])
   @@index([inventoryItemId])
   @@index([billNo])
+  @@index([invoiceNo])
   @@index([category])
   @@index([deletedAt])
   @@index([reversedAt])
@@ -2656,6 +3049,50 @@ model FabricRoll {
   isHeld   Boolean   @default(false) @map("is_held")
   remarks  String?   @db.Text
 
+  // --- SHADE AND DYE LOT ----------------------------------------------------
+  //
+  //  Two rolls of "Natural 10 oz" are not interchangeable on one bag. Cloth
+  //  dyed in different batches differs in shade by a margin the buyer's QC
+  //  will see across a seam, so the front panel, back panel and gusset of one
+  //  bag must come from the same shade. These two fields are how the system
+  //  knows, and FabricIssue refuses to mix them on one cutting challan line
+  //  without a recorded reason (domain/shade.js).
+  //
+  //  Both are optional: a roll nobody has graded is honestly "unknown", and
+  //  guessing a shade is how two batches end up in one bundle.
+
+  /// The shade band the roll was graded into - "A", "B", "S1". Uppercased.
+  shade             String?   @db.VarChar(20)
+  /// The dye house's batch / lot number, from the mill's packing list at GRN
+  /// or the job worker's challan when the roll comes back from dyeing.
+  dyeLot            String?   @map("dye_lot") @db.VarChar(40)
+  /// Who last graded it, and when - a shade is a judgement somebody made.
+  shadeMarkedAt     DateTime? @map("shade_marked_at") @db.Timestamptz(3)
+  shadeMarkedByName String?   @map("shade_marked_by_name") @db.VarChar(120)
+
+  // --- INWARD INSPECTION ----------------------------------------------------
+  //
+  //  The store's check on a roll after the GRN: is the length what the bill
+  //  says, are the width and GSM what was ordered, and how much of it is
+  //  faulty. Set PENDING on every roll a GRN creates; see InspectionStatus.
+  //
+  //  The measured figures are optional because an inspector who only looked
+  //  for faults has not measured anything, and a blank is truer than a copy of
+  //  the billed figure.
+
+  inspectionStatus    InspectionStatus? @map("inspection_status")
+  /// Length found on the inspection table. Against `receivedQty` it is the
+  /// supplier's short-length on this roll.
+  inspectedQty        Decimal?          @map("inspected_qty") @db.Decimal(18, 4)
+  inspectedWidth      Decimal?          @map("inspected_width") @db.Decimal(10, 2)
+  inspectedGsm        Decimal?          @map("inspected_gsm") @db.Decimal(10, 2)
+  /// Length the inspector marked faulty - holes, slubs, stains, shade bars.
+  inspectionDefectQty Decimal?          @map("inspection_defect_qty") @db.Decimal(18, 4)
+  inspectionRemarks   String?           @map("inspection_remarks") @db.Text
+  inspectedAt         DateTime?         @map("inspected_at") @db.Timestamptz(3)
+  inspectedById       String?           @map("inspected_by_id") @db.Uuid
+  inspectedByName     String?           @map("inspected_by_name") @db.VarChar(120)
+
   /// F-04 - THE ROLL RECORD WAS WRITTEN OFF BY A GRN REVERSAL.
   ///
   /// Distinct from `deletedAt`, and the distinction is the whole point.
@@ -2677,11 +3114,22 @@ model FabricRoll {
   /// stamped here so its label goes back into circulation.
   writtenOffAt DateTime? @map("written_off_at") @db.Timestamptz(3)
 
+  /// A REMNANT: end-bits a cutting issue put back into stock, booked as a roll
+  /// of their own so they can be issued again through the ordinary Fabric
+  /// Issue. Numbered after the roll they were cut from (FAB-0123-R1) and
+  /// linked to it, so the cloth still traces to the receipt that bought it.
+  isRemnant    Boolean      @default(false) @map("is_remnant")
+  parentRollId String?      @map("parent_roll_id") @db.Uuid
+  parentRoll   FabricRoll?  @relation("RollRemnants", fields: [parentRollId], references: [id], onDelete: SetNull)
+  remnants     FabricRoll[] @relation("RollRemnants")
+
   inventoryItemId String?        @map("inventory_item_id") @db.Uuid
   inventoryItem   InventoryItem? @relation(fields: [inventoryItemId], references: [id], onDelete: SetNull)
 
   fabricIssues    FabricIssue[]
   dyeIssues       DyeIssue[]
+  /// C16 - the job work orders that cover this roll as one of several.
+  dyeIssueRolls   DyeIssueRoll[]
   dyeingReceipts  DyeingReceipt[]
   scrutinies      FabricScrutiny[]
   /// C4 - individual defect findings recorded against this roll.
@@ -2700,8 +3148,12 @@ model FabricRoll {
   @@index([vendorId])
   @@index([stage])
   @@index([colorCode])
+  @@index([shade])
+  @@index([dyeLot])
+  @@index([inspectionStatus])
   @@index([deletedAt])
   @@index([writtenOffAt])
+  @@index([parentRollId])
   @@map("fabric_rolls")
 }
 
@@ -2740,6 +3192,9 @@ model InventoryItem {
   subCategory     String  @default("") @map("sub_category") @db.VarChar(60)
   /// L_AccessoriesItem
   accessoriesItem String  @default("") @map("accessories_item") @db.VarChar(80)
+  /// Retired: no longer read or written. Kept so the values entered before
+  /// it was retired stay in the database.
+  accessoryType   String  @default("") @map("accessory_type") @db.VarChar(120)
   /// L_ColorCode
   colorCode       String  @default("") @map("color_code") @db.VarChar(60)
   /// L_FabricContent
@@ -2769,6 +3224,8 @@ model InventoryItem {
   dyeIssues     DyeIssue[]
   /// C6 - cutting challans that consumed this item off the cutting floor.
   cuttingIssues CuttingIssue[]
+  /// FIFO - the cost layers this item's stock is held at.
+  costLayers    StockCostLayer[]
 
   createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
   createdById String?   @map("created_by_id") @db.Uuid
@@ -2883,6 +3340,10 @@ model StockLedger {
 
   remarks String? @db.Text
 
+  /// FIFO - the layers an IN opened, and the layers an OUT consumed.
+  openedLayers StockCostLayer[]        @relation("LayerSource")
+  consumptions StockLayerConsumption[] @relation("LayerConsumption")
+
   createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
   createdById   String?  @map("created_by_id") @db.Uuid
   /// Who moved the stock, as a name. A ledger has to stay readable after the
@@ -2933,6 +3394,10 @@ model FabricIssue {
   issuedByEmployee   Employee?     @relation(fields: [issuedByEmployeeId], references: [id], onDelete: SetNull)
   /// Name as printed on the slip.
   issuedByName       String        @map("issued_by_name") @db.VarChar(120)
+  /// Who the fabric is handed to - the cutting contractor, for a cutting
+  /// issue. Picked from Employees or typed; only the name is kept. Null on
+  /// issues raised before it was asked.
+  issuedToName       String?       @map("issued_to_name") @db.VarChar(120)
   /// Excel: "Fabric Qty  Issued" (Manual)
   fabricQtyIssued    Decimal       @map("fabric_qty_issued") @db.Decimal(18, 4)
   /// Excel: "Fabric name" (Dropdown) - note on sheet: "eg- 10 oz"
@@ -2987,8 +3452,37 @@ model FabricIssue {
   jobWorkId String?   @map("job_work_id") @db.Uuid
   jobWork   DyeIssue? @relation("JobWorkChallans", fields: [jobWorkId], references: [id], onDelete: Restrict)
 
-  dyeIssues     DyeIssue[] @relation("JobWorkFirstIssue")
-  cuttingIssues CuttingIssue[]
+  /// The roll's shade and dye lot AS ISSUED - snapshotted, because the shade
+  /// check on the next issue against the same challan line is judged against
+  /// what was actually cut, not against a roll somebody re-graded afterwards.
+  shade          String? @db.VarChar(20)
+  dyeLot         String? @map("dye_lot") @db.VarChar(40)
+  /// Set only when this issue knowingly put a second shade or lot onto a
+  /// cutting challan line. The reason is the override; without it the issue
+  /// is refused. Null on every issue that matched.
+  shadeMixReason String? @map("shade_mix_reason") @db.Text
+
+  /// ROLLS ISSUED TOGETHER - FIB-0001.
+  ///
+  /// A storeman taking four rolls to the cutting floor posts them in one go.
+  /// Each roll is still its own issue, with its own number, ledger legs and
+  /// downstream cutting issues; this is what ties them back together so the
+  /// list can show the group and the challan can print all of them on one
+  /// sheet. Null on an issue posted on its own.
+  batchNo String? @map("batch_no") @db.VarChar(40)
+
+  /// When the fabric is wanted back from the job worker, or the cutting done.
+  /// Printed on the challan, so a batch shares it like the date and remarks.
+  deliveryDate DateTime? @map("delivery_date") @db.Date
+
+  dyeIssues             DyeIssue[]                @relation("JobWorkFirstIssue")
+  cuttingIssues         CuttingIssue[]
+  /// ...and as a further fabric issue of a challan cut from several.
+  cuttingIssueLinks     CuttingIssueFabricIssue[]
+  /// The receipts that accounted for this issue's cloth on the cutting floor.
+  cutPiecesReceipts     CutPiecesReceipt[]
+  /// ...as roll 2 onwards of a receipt cut from several rolls.
+  cutPiecesReceiptRolls CutPiecesReceiptRoll[]
 
   createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
   createdById String?   @map("created_by_id") @db.Uuid
@@ -3006,6 +3500,7 @@ model FabricIssue {
   @@index([status])
   @@index([inventoryItemId])
   @@index([cuttingChallanLineId])
+  @@index([batchNo])
   @@index([deletedAt])
   @@map("fabric_issues")
 }
@@ -3036,12 +3531,31 @@ model DyeIssue {
   dyeIssueNo String @unique @map("dye_issue_no") @db.VarChar(40)
 
   /// Excel: "Date" (Auto)
-  issueDate    DateTime       @map("issue_date") @db.Date
+  issueDate DateTime       @map("issue_date") @db.Date
   /// Excel: "Process" (Manual -> L_Process): Dyeing / Printing / Washing / Finishing
-  process      JobWorkProcess
+  process   JobWorkProcess
   /// Excel: "Roll No" (Auto-Dropdown -> FabricRoll)
-  rollId       String         @map("roll_id") @db.Uuid
-  roll         FabricRoll     @relation(fields: [rollId], references: [id], onDelete: Restrict)
+  ///
+  /// C16: THE LEAD ROLL - line 1's roll, kept in step by the service.
+  ///
+  /// It is NOT the authority on what the job covers; `rolls` below is. A
+  /// dyeing lot is several rolls going to one vendor under one order, and this
+  /// column held the only roll a job could name - so five rolls meant five job
+  /// orders, five approvals and five numbers for one physical lot.
+  ///
+  /// The column stays, and stays NOT NULL, for exactly the reason
+  /// `BuyerOrder.styleId` did when C13 split orders into lines: every list
+  /// screen, report and printed challan reads it, and on a single-roll job -
+  /// which is every job raised before C16 - it is precisely right.
+  ///
+  /// ANYTHING DECIDING WHETHER A ROLL MAY BE SENT MUST READ `rolls`, NOT THIS.
+  /// fabricIssue.assertJobWorkAuthorised() matches on the set, because a
+  /// challan for the second roll of a job would otherwise find no authority.
+  rollId    String         @map("roll_id") @db.Uuid
+  roll      FabricRoll     @relation(fields: [rollId], references: [id], onDelete: Restrict)
+
+  /// C16 - every roll this job covers. THE AUTHORITY on what may be sent.
+  rolls        DyeIssueRoll[]
   /// Excel: "Colour Code" (Auto-Dropdown -> L_ColorCode)
   colourCode   String?        @map("colour_code") @db.VarChar(60)
   /// Excel: "Content" (Manual -> L_FabricContent)
@@ -3062,6 +3576,12 @@ model DyeIssue {
   /// Excel: "Pin Code" (Number)
   pinCode      String?        @map("pin_code") @db.VarChar(12)
   /// Excel: "Qty" (Manual)
+  ///
+  /// C16: SERVER-CALCULATED. The sum of `qty` across the job's rolls,
+  /// recomputed on every write and never accepted from a client - the rule
+  /// `BuyerOrder.orderQty` already follows. A header quantity typed
+  /// independently of the rolls would be a second answer to "how much cloth
+  /// went to this dyer", and the two would drift.
   qty          Decimal        @db.Decimal(18, 4)
   /// Excel: "UOM" (Auto -> L_UOM)
   uom          String         @db.VarChar(20)
@@ -3071,6 +3591,8 @@ model DyeIssue {
   amount       Decimal        @db.Decimal(18, 2)
   /// Excel: "Remark" (Text)
   remark       String?        @db.Text
+  /// When the job worker is to send the fabric back. Printed on the order.
+  deliveryDate DateTime?      @map("delivery_date") @db.Date
 
   /// Excel: "Fabric Stage" - whether the fabric goes out before or after
   /// stitching. The Printing sheet carries this column; the same distinction
@@ -3093,7 +3615,7 @@ model DyeIssue {
   /// of its challans (fabric issues). A PO for 10,000 may go out as two
   /// challans of 5,000. Re-derived from the challans on every issue, never
   /// typed. `dye_issues_issued_within_ordered` keeps it within `qty`.
-  issuedQty Decimal @default(0) @map("issued_qty") @db.Decimal(18, 4)
+  issuedQty Decimal       @default(0) @map("issued_qty") @db.Decimal(18, 4)
   /// The challans that sent fabric out against this order.
   challans  FabricIssue[] @relation("JobWorkChallans")
 
@@ -3151,8 +3673,9 @@ model DyeIssue {
   /// Excel-side status of the job work lot.
   status StatusGeneral @default(PENDING)
 
-  receipts   DyeingReceipt[]
-  gatePasses GatePass[]
+  receipts      DyeingReceipt[]
+  gatePasses    GatePass[]
+  gatePassLines GatePassLine[]
 
   createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
   createdById String?   @map("created_by_id") @db.Uuid
@@ -3172,6 +3695,82 @@ model DyeIssue {
   @@index([inventoryItemId])
   @@index([deletedAt])
   @@map("dye_issues")
+}
+
+/// C16 - ONE ROLL OF A JOB WORK ORDER.
+///
+/// ===========================================================================
+///  WHY THIS TABLE EXISTS
+/// ===========================================================================
+///
+///  A dyeing lot is physically several rolls: one vendor, one shade, one
+///  despatch. The job work order could name exactly one, so sending five rolls
+///  meant raising five orders, getting five approvals and quoting five numbers
+///  for a single lot - and the vendor received one pile of cloth with five
+///  pieces of paper that did not add up to it.
+///
+///  The split follows C13's precedent on BuyerOrder exactly: the header keeps
+///  its lead roll and a SERVER-CALCULATED total quantity, and this table is
+///  the authority on what the order actually covers.
+///
+/// ===========================================================================
+///  WHY THE QUANTITY IS PER ROLL AND NOT SHARED
+/// ===========================================================================
+///
+///  Shrinkage is measured against what went out, roll by roll: a lot where one
+///  roll came back four per cent short and the rest were clean is a different
+///  fact from one where every roll lost a little, and only the first is a
+///  vendor problem. DyeingReceipt already records its return per roll, so the
+///  issued side has to be per roll too or the two cannot be reconciled.
+///
+///  `issuedQty` and `receivedQty` are running totals maintained by the fabric
+///  issue and the dyeing receipt. They are the per-roll counterparts of the
+///  header's, and they are what decides whether another challan may draw on
+///  this roll - see fabricIssue.assertJobWorkAuthorised().
+model DyeIssueRoll {
+  id         String   @id @default(uuid()) @db.Uuid
+  dyeIssueId String   @map("dye_issue_id") @db.Uuid
+  dyeIssue   DyeIssue @relation(fields: [dyeIssueId], references: [id], onDelete: Cascade)
+
+  lineNo Int @map("line_no")
+
+  rollId String     @map("roll_id") @db.Uuid
+  roll   FabricRoll @relation(fields: [rollId], references: [id], onDelete: Restrict)
+
+  /// How much of THIS roll the job covers. The header's `qty` is their sum.
+  qty Decimal @db.Decimal(18, 4)
+
+  /// Sent out against this roll by fabric issue challans, and returned against
+  /// it by dyeing receipts. Both maintained by the services that move stock.
+  issuedQty   Decimal @default(0) @map("issued_qty") @db.Decimal(18, 4)
+  receivedQty Decimal @default(0) @map("received_qty") @db.Decimal(18, 4)
+
+  /// What this roll is expected back as - its qty less the tolerance frozen on
+  /// the header. Stored per roll so a short return names the roll that was
+  /// short, rather than a lot total that hides it.
+  expectedReturnQty Decimal @map("expected_return_qty") @db.Decimal(18, 4)
+
+  remarks String? @db.Text
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  deletedById String?   @map("deleted_by_id") @db.Uuid
+
+  @@unique([dyeIssueId, lineNo])
+  /// One roll cannot appear twice on one order - that is one line with a
+  /// bigger quantity, and two would each carry their own running totals.
+  ///
+  /// `map:` and not `name:`. `name:` renames the key on the generated client
+  /// and leaves the database index at Prisma's default, which is how the
+  /// migration and the schema come to disagree about what the index is called.
+  @@unique([dyeIssueId, rollId], map: "dye_issue_roll_identity")
+  @@index([dyeIssueId])
+  @@index([rollId])
+  @@index([deletedAt])
+  @@map("dye_issue_rolls")
 }
 
 /// EXCEL SHEET: "Dyeing Receipt" - Fabric Received from Dyeing (Shekwati4.xlsx)
@@ -3277,6 +3876,18 @@ model Printing {
   qty          Decimal     @db.Decimal(18, 4)
   /// Excel: "UOM" (Dropdown -> L_UOM); Roll for pre-stitch, Pcs for post-stitch
   uom          String      @db.VarChar(20)
+  /// Phase 2 - "Pcs Received Back". What the printer has returned of `qty`.
+  /// qty - qtyReceived is OUT for printing: stitched, but not available to
+  /// any later stage until it comes back. Never more than `qty` (CHECK).
+  qtyReceived  Decimal     @default(0) @map("qty_received") @db.Decimal(18, 4)
+  /// The day the last pieces came back, when they have.
+  receivedDate DateTime?   @map("received_date") @db.Date
+  /// After stitching only: the stitching unit the pieces were sent from
+  /// (L_StitchingUnit). Pieces out for printing are held against THAT unit,
+  /// so ironing cannot receive them from it until they are back. Required on
+  /// every after-stitching row written since Ironing; null on older rows,
+  /// which are held against the order as a whole instead.
+  fromUnit     String?     @map("from_unit") @db.VarChar(80)
   /// Excel: "Remarks" (text)
   remarks      String?     @db.Text
 
@@ -3786,6 +4397,9 @@ model MaterialPlanLine {
   category        ItemCategory
   subCategory     String?      @map("sub_category") @db.VarChar(60)
   accessoriesItem String?      @map("accessories_item") @db.VarChar(80)
+  /// Retired: no longer read or written. Kept so the values entered before
+  /// it was retired stay in the database.
+  accessoryType   String?      @map("accessory_type") @db.VarChar(120)
   colorCode       String?      @map("color_code") @db.VarChar(60)
   content         String?      @db.VarChar(80)
   gsm             String?      @db.VarChar(20)
@@ -3868,14 +4482,13 @@ model CuttingChallan {
   styleId String     @map("style_id") @db.Uuid
   style   Style      @relation(fields: [styleId], references: [id], onDelete: Restrict)
 
-  /// THE APPROVED PLANNING VERSION THIS CHALLAN IS RAISED AGAINST.
+  /// THE APPROVED PLANNING VERSION THIS CHALLAN IS RAISED AGAINST, if any.
   ///
-  /// Required, and required to be approved: the whole point of the document is
-  /// that cutting draws against an authorised plan rather than against a
-  /// telephone call. `assertPlanApproved()` checks the state; the foreign key
-  /// only guarantees the plan exists.
-  planningId     String        @map("planning_id") @db.Uuid
-  planning       Planning      @relation(fields: [planningId], references: [id], onDelete: Restrict)
+  /// Optional: a requirement may be raised before planning is done. When one
+  /// is named it has to be approved - `resolveApprovedPlan()` checks the state;
+  /// the foreign key only guarantees the plan exists.
+  planningId     String?       @map("planning_id") @db.Uuid
+  planning       Planning?     @relation(fields: [planningId], references: [id], onDelete: Restrict)
   /// The Plan Approval version that authorised that plan, where the office
   /// works through one. Null where the plan itself carries the approval.
   planApprovalId String?       @map("plan_approval_id") @db.Uuid
@@ -3883,6 +4496,11 @@ model CuttingChallan {
 
   containerNo String?   @map("container_no") @db.VarChar(40)
   requiredBy  DateTime? @map("required_by") @db.Date
+
+  /// Who the material is to be issued to - the cutting contractor or master.
+  /// Typed or picked from the Cutting employees; the Fabric Issue raised
+  /// against a line starts from it.
+  issueToName String? @map("issue_to_name") @db.VarChar(120)
 
   /// Fulfilment status of the challan as a whole, derived from its lines by
   /// `recomputeFulfilment()` and never typed.
@@ -4033,12 +4651,88 @@ model CutPiecesReceipt {
   pcsReceived     Decimal @map("pcs_received") @db.Decimal(18, 4)
   /// Pieces cut badly or damaged, counted but not usable.
   pcsRejected     Decimal @default(0) @map("pcs_rejected") @db.Decimal(18, 4)
+  /// DERIVED from the style's panel list when it has one:
+  /// pcsReceived x handles per bag. Typed only for a style with no panel list.
   handlesReceived Decimal @default(0) @map("handles_received") @db.Decimal(18, 4)
+
+  /// The style's panel list as it stood when these pieces were counted in -
+  /// panels per bag (every component) and handles per bag (HANDLE components).
+  /// Frozen so a later correction to the style does not rewrite this receipt.
+  /// Null on a style with no panel list, where the counts were typed.
+  panelsPerBag   Int?     @map("panels_per_bag")
+  handlesPerBag  Int?     @map("handles_per_bag")
+  /// pcsReceived x panelsPerBag - every cut panel handed over. Derived.
+  panelsReceived Decimal? @map("panels_received") @db.Decimal(18, 4)
+  /// The per-component breakdown behind panelsReceived, as it was multiplied:
+  /// [{ name, componentType, piecesPerBag, pieces }].
+  panelBreakdown Json?    @map("panel_breakdown") @db.JsonB
 
   /// The logged-in user who counted the pieces in.
   receivedByName String? @map("received_by_name") @db.VarChar(120)
 
   remarks String? @db.Text
+
+  // --- SAMPLE CHECK, BEFORE STITCHING ----------------------------------------
+  //
+  //  A defect found at the stitching machine costs a bag; found here it costs
+  //  a panel. The checker opens `sampleQty` pieces and records every defect
+  //  (the `defects` lines); the rate against `acceptLimitPct` decides the lot.
+  //  Only a PASSED lot counts as ready for stitching, less the defective
+  //  pieces pulled out of it. Changing the good-piece count resets the check.
+
+  checkStatus    CutCheckStatus @default(PENDING) @map("check_status")
+  /// Pieces opened and checked.
+  sampleQty      Decimal?       @map("sample_qty") @db.Decimal(18, 4)
+  /// Pieces found defective in the sample - the sum of the defect lines.
+  /// Pulled out of the lot; they never go to stitching.
+  defectivePcs   Decimal?       @map("defective_pcs") @db.Decimal(18, 4)
+  /// defectivePcs / sampleQty x 100. Derived.
+  defectRatePct  Decimal?       @map("defect_rate_pct") @db.Decimal(9, 3)
+  /// The limit the lot was judged against, frozen with the result.
+  acceptLimitPct Decimal?       @map("accept_limit_pct") @db.Decimal(9, 3)
+  checkedAt      DateTime?      @map("checked_at") @db.Timestamptz(3)
+  checkedById    String?        @map("checked_by_id") @db.Uuid
+  checkedByName  String?        @map("checked_by_name") @db.VarChar(120)
+  checkRemarks   String?        @map("check_remarks") @db.Text
+
+  defects CutPieceDefect[]
+
+  // --- C6: THE FABRIC THE PIECES WERE CUT FROM ------------------------------
+  //
+  //  Moved here from the Cutting Issue: the cutting floor reports its output
+  //  when it hands the pieces over, so this is where the cloth is accounted
+  //  for and taken off the cutting floor in the ledger.
+  //
+  //      issued = consumed + remainder + remnants + wastage + fabric damage
+  //
+  //  All zero on a receipt that carries no fabric - a lot whose cloth was
+  //  accounted for on another receipt of the same cut.
+  //
+  //  ROLL-WISE. A lay is spread from several rolls, and each roll is
+  //  accounted for on its own, against the fabric issue that put it on the
+  //  floor. These columns are roll 1; rolls 2 onwards are `extraRolls`.
+
+  /// The fabric issue that put this cloth on the cutting floor.
+  fabricIssueId   String?      @map("fabric_issue_id") @db.Uuid
+  fabricIssue     FabricIssue? @relation(fields: [fabricIssueId], references: [id], onDelete: Restrict)
+  fabricUom       String       @default("Mtrs") @map("fabric_uom") @db.VarChar(20)
+  issuedQty       Decimal      @default(0) @map("issued_qty") @db.Decimal(18, 4)
+  /// Pieces the cutting master says were cut from this roll. Where it is
+  /// given, consumedQty is pcsCut x the style's average fabric per piece -
+  /// what the cut should have taken - and is not typed.
+  pcsCut          Decimal?     @map("pcs_cut") @db.Decimal(18, 4)
+  consumedQty     Decimal      @default(0) @map("consumed_qty") @db.Decimal(18, 4)
+  remainderQty    Decimal      @default(0) @map("remainder_qty") @db.Decimal(18, 4)
+  remnantQty      Decimal      @default(0) @map("remnant_qty") @db.Decimal(18, 4)
+  wastageQty      Decimal      @default(0) @map("wastage_qty") @db.Decimal(18, 4)
+  fabricDamageQty Decimal      @default(0) @map("fabric_damage_qty") @db.Decimal(18, 4)
+  /// Non-null is the proof the ledger moved. From then on the fabric figures
+  /// are fixed and the receipt cannot be deleted.
+  stockPostedAt   DateTime?    @map("stock_posted_at") @db.Timestamptz(3)
+  remnantRollNo   String?      @map("remnant_roll_no") @db.VarChar(40)
+
+  /// Rolls 2 onwards of the cloth these pieces were cut from.
+  extraRolls CutPiecesReceiptRoll[]
 
   createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
   createdById String?   @map("created_by_id") @db.Uuid
@@ -4047,13 +4741,88 @@ model CutPiecesReceipt {
   deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
   deletedById String?   @map("deleted_by_id") @db.Uuid
 
+  @@index([fabricIssueId])
   @@index([orderId])
   @@index([styleId])
   @@index([cuttingChallanId])
   @@index([cuttingMasterId])
   @@index([receiptDate])
+  @@index([checkStatus])
   @@index([deletedAt])
   @@map("cut_pieces_receipts")
+}
+
+/// ---------------------------------------------------------------------------
+///  ONE LAY, SEVERAL ROLLS
+/// ---------------------------------------------------------------------------
+///
+///  The pieces on a receipt are cut from a lay spread off several rolls, and
+///  the cloth is accounted for roll by roll: each roll balances on its own and
+///  comes off the cutting floor against its own fabric issue. The receipt's
+///  own fabric columns stay roll 1, so every report that reads them is
+///  unchanged; each further roll is a row here, with the same six quantities.
+///
+///  Written once, with the receipt's fabric, and fixed from then on.
+model CutPiecesReceiptRoll {
+  id String @id @default(uuid()) @db.Uuid
+
+  receiptId String           @map("receipt_id") @db.Uuid
+  receipt   CutPiecesReceipt @relation(fields: [receiptId], references: [id], onDelete: Cascade)
+  /// 2 onwards - roll 1 is the receipt itself.
+  lineNo    Int              @map("line_no")
+
+  fabricIssueId   String      @map("fabric_issue_id") @db.Uuid
+  fabricIssue     FabricIssue @relation(fields: [fabricIssueId], references: [id], onDelete: Restrict)
+  fabricUom       String      @default("Mtrs") @map("fabric_uom") @db.VarChar(20)
+  issuedQty       Decimal     @map("issued_qty") @db.Decimal(18, 4)
+  /// As on the receipt: pieces cut from this roll; consumed derives from it.
+  pcsCut          Decimal?    @map("pcs_cut") @db.Decimal(18, 4)
+  consumedQty     Decimal     @default(0) @map("consumed_qty") @db.Decimal(18, 4)
+  remainderQty    Decimal     @default(0) @map("remainder_qty") @db.Decimal(18, 4)
+  remnantQty      Decimal     @default(0) @map("remnant_qty") @db.Decimal(18, 4)
+  wastageQty      Decimal     @default(0) @map("wastage_qty") @db.Decimal(18, 4)
+  fabricDamageQty Decimal     @default(0) @map("fabric_damage_qty") @db.Decimal(18, 4)
+  remnantRollNo   String?     @map("remnant_roll_no") @db.VarChar(40)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([receiptId, lineNo])
+  @@unique([receiptId, fabricIssueId])
+  @@index([fabricIssueId])
+  @@map("cut_pieces_receipt_rolls")
+}
+
+/// One defect found in the sample check of a cut-pieces lot: which panel,
+/// what was wrong with it, and how many pieces.
+///
+/// This is the answer to "which pieces will give trouble at stitching":
+/// grouped by panel and type over an order, it says "Front panel - Hole - 6"
+/// before a single bag is sewn. Replaced wholesale each time the check is
+/// recorded; the audit trail keeps earlier checks.
+model CutPieceDefect {
+  id        String           @id @default(uuid()) @db.Uuid
+  receiptId String           @map("receipt_id") @db.Uuid
+  receipt   CutPiecesReceipt @relation(fields: [receiptId], references: [id], onDelete: Cascade)
+
+  lineNo Int @map("line_no")
+
+  /// The style panel the defect is on - "Front panel", "Handle". Typed from
+  /// the style's panel list; free text for a style that has none.
+  panel      String? @db.VarChar(80)
+  /// L_CutPieceDefect - "Hole", "Mis-cut", "Notch missing".
+  defectType String  @map("defect_type") @db.VarChar(80)
+  /// Pieces with this defect.
+  qty        Decimal @db.Decimal(18, 4)
+  remarks    String? @db.Text
+
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?  @map("created_by_id") @db.Uuid
+
+  @@unique([receiptId, lineNo])
+  @@index([receiptId])
+  @@index([defectType])
+  @@map("cut_piece_defects")
 }
 
 // ===========================================================================
@@ -4104,10 +4873,6 @@ model CuttingIssue {
   /// Excel: "Handle issued" (Manual)
   handleIssued                 Decimal    @default(0) @map("handle_issued") @db.Decimal(18, 4)
 
-  /// Thread, labels and other trims sent with the cut pieces, as
-  /// [{ item, description, qty, uom }]. Printed on the challan; does not move stock.
-  accessories                  Json       @default("[]") @db.JsonB
-
   // --- C6: THE FABRIC EQUATION, AND THE REMAINDER THAT ROLLS BACK ----------
   //
   //  A cutting issue now moves stock. The fabric came to the cutting floor on
@@ -4133,8 +4898,46 @@ model CuttingIssue {
   wastageQty      Decimal @default(0) @map("wastage_qty") @db.Decimal(18, 4)
   /// Fabric damaged during cutting and recorded separately from normal wastage.
   fabricDamageQty Decimal @default(0) @map("fabric_damage_qty") @db.Decimal(18, 4)
-  /// UOM the four quantities above are measured in (the sheet works in Mtrs).
+  /// END-BITS. Usable offcuts too short to go back as a roll but long enough
+  /// to cut a pocket, a handle or a sample from. Re-enter stock at the
+  /// REMNANT STORE rather than being thrown away with the wastage, so they
+  /// can be issued again and are valued as stock rather than written off.
+  remnantQty      Decimal @default(0) @map("remnant_qty") @db.Decimal(18, 4)
+  /// UOM the quantities above are measured in (the sheet works in Mtrs).
   fabricUom       String  @default("Mtrs") @map("fabric_uom") @db.VarChar(20)
+
+  // --- PLANNED VS ACTUAL CONSUMPTION, FROZEN AT POSTING ----------------------
+  //
+  //  What the style SAYS one bag takes, times the bags actually cut, against
+  //  what the floor actually used. Written by post() and never typed, so the
+  //  cutting-efficiency report reads what was true on the day rather than
+  //  re-deriving it from a style whose average has since been renegotiated.
+
+  /// The style's average fabric per piece at posting.
+  stdConsumptionPerPc   Decimal? @map("std_consumption_per_pc") @db.Decimal(12, 4)
+  /// (good pieces + damaged pieces) x stdConsumptionPerPc - what the cut
+  /// SHOULD have used. Damaged pieces count because the cloth was cut for
+  /// them all the same.
+  plannedConsumptionQty Decimal? @map("planned_consumption_qty") @db.Decimal(18, 4)
+  /// What the cut ACTUALLY used: consumed + wastage + fabric damage. Neither
+  /// the remainder nor the remnants, which went back into stock.
+  actualConsumptionQty  Decimal? @map("actual_consumption_qty") @db.Decimal(18, 4)
+  /// planned / actual, as a fraction. 1.0 = exactly to standard; below 1 the
+  /// floor used more cloth than the style allows.
+  cuttingEfficiency     Decimal? @map("cutting_efficiency") @db.Decimal(9, 6)
+
+  // --- PANELS, FROM THE STYLE ------------------------------------------------
+  /// Frozen from the style's panel list at the time of writing; see
+  /// CutPiecesReceipt for the reasoning. Null when the style has none.
+  panelsPerBag   Int?     @map("panels_per_bag")
+  handlesPerBag  Int?     @map("handles_per_bag")
+  /// cuttingPcsIssued x panelsPerBag. Derived.
+  panelsIssued   Decimal? @map("panels_issued") @db.Decimal(18, 4)
+  panelBreakdown Json?    @map("panel_breakdown") @db.JsonB
+
+  /// Thread, labels and other trims sent with the cut pieces, as
+  /// [{ item, description, qty, uom }]. Printed on the challan; does not move stock.
+  accessories    Json     @default("[]") @db.JsonB
 
   /// C6 - the moment the challan, its OUT for consumption and wastage and its
   /// IN for the remainder were committed together. Non-null is the proof the
@@ -4157,13 +4960,16 @@ model CuttingIssue {
   remarks         String?       @db.Text
 
   /// The plan and the plan approval that authorise this cutting issue.
-  planningId     String?       @map("planning_id") @db.Uuid
-  planning       Planning?     @relation(fields: [planningId], references: [id], onDelete: SetNull)
-  planApprovalId String?       @map("plan_approval_id") @db.Uuid
-  planApproval   PlanApproval? @relation(fields: [planApprovalId], references: [id], onDelete: SetNull)
-  /// The fabric issue whose roll was cut for this challan.
-  fabricIssueId  String?       @map("fabric_issue_id") @db.Uuid
-  fabricIssue    FabricIssue?  @relation(fields: [fabricIssueId], references: [id], onDelete: SetNull)
+  planningId        String?                   @map("planning_id") @db.Uuid
+  planning          Planning?                 @relation(fields: [planningId], references: [id], onDelete: SetNull)
+  planApprovalId    String?                   @map("plan_approval_id") @db.Uuid
+  planApproval      PlanApproval?             @relation(fields: [planApprovalId], references: [id], onDelete: SetNull)
+  /// The fabric issue whose roll was cut for this challan. When the pieces
+  /// were cut from several, this is the first; the rest are
+  /// `extraFabricIssues`.
+  fabricIssueId     String?                   @map("fabric_issue_id") @db.Uuid
+  fabricIssue       FabricIssue?              @relation(fields: [fabricIssueId], references: [id], onDelete: SetNull)
+  extraFabricIssues CuttingIssueFabricIssue[]
 
   /// The authorisation, where this challan cuts more than the plan permits.
   /// Null is the normal case: the challan is within the permitted quantity.
@@ -4184,6 +4990,19 @@ model CuttingIssue {
 
   gatePasses GatePass[]
 
+  // --- RECEIVED BACK AT IRONING ----------------------------------------------
+  //
+  //  The stitched pieces of this challan as they arrive at ironing. DERIVED,
+  //  never typed: ironing.service.js recomputes both columns for the unit,
+  //  order and style after every ironing write, sharing what the unit has
+  //  sent to ironing across its challans oldest first. Nothing else on a
+  //  posted challan changes - the cut stays exactly as it was recorded.
+
+  /// Pieces of this challan received at ironing so far.
+  pcsReceivedAtIroning Decimal              @default(0) @map("pcs_received_at_ironing") @db.Decimal(18, 4)
+  /// Not received / Partially received / Closed.
+  ironingReceiptStatus IroningReceiptStatus @default(NOT_RECEIVED) @map("ironing_receipt_status")
+
   createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
   createdById String?   @map("created_by_id") @db.Uuid
   updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
@@ -4203,4 +5022,1773 @@ model CuttingIssue {
   @@index([inventoryItemId])
   @@index([deletedAt])
   @@map("cutting_issues")
+}
+
+/// ---------------------------------------------------------------------------
+///  PIECES CUT FROM SEVERAL FABRIC ISSUES
+/// ---------------------------------------------------------------------------
+///
+///  A lot going to stitching is often cut from more than one roll, and so from
+///  more than one fabric issue. The challan's own `fabricIssueId` stays the
+///  first, so every report and print that reads it is unchanged; each further
+///  issue the pieces were cut from is a row here, and is held to the same two
+///  checks (fabric process complete, stock issued) as the first.
+model CuttingIssueFabricIssue {
+  id String @id @default(uuid()) @db.Uuid
+
+  cuttingIssueId String       @map("cutting_issue_id") @db.Uuid
+  cuttingIssue   CuttingIssue @relation(fields: [cuttingIssueId], references: [id], onDelete: Cascade)
+  /// 2 onwards - the first is the challan's own fabricIssueId.
+  lineNo         Int          @map("line_no")
+
+  fabricIssueId String      @map("fabric_issue_id") @db.Uuid
+  fabricIssue   FabricIssue @relation(fields: [fabricIssueId], references: [id], onDelete: Restrict)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@unique([cuttingIssueId, lineNo])
+  @@unique([cuttingIssueId, fabricIssueId])
+  @@index([fabricIssueId])
+  @@map("cutting_issue_fabric_issues")
+}
+
+// ===========================================================================
+//  PRODUCTION PHASE 2 - STITCHING AND HOURLY MONITORING
+// ===========================================================================
+
+/// EXCEL SHEET: "Stitching Record" - what a stitching unit stitched in a day.
+/// (Role Acess - Stitching Unit (Supervisor))
+///
+/// ONE ROW PER UNIT, DATE, ORDER AND STYLE. The supervisor states the day's
+/// output once; a second entry for the same day is an edit of this row, not a
+/// second row (partial unique index in the migration, live rows only).
+///
+/// THE CEILING. A unit can never have stitched more pieces of an order and
+/// style than the cutting issues POSTED to it carried. stitching.service.js
+/// checks the running total under an advisory lock on every write.
+///
+/// The workbook's sample row (10,000 / 900 / 100) does not add up. Remaining
+/// here is Deliverable - Actual, written by the server and held to it by a
+/// CHECK constraint. Negative means the unit stitched more than the day asked.
+model StitchingRecord {
+  id String @id @default(uuid()) @db.Uuid
+
+  /// Excel: "Unit" (Auto from the supervisor's login; Dropdown for Admin)
+  /// -> L_StitchingUnit, the same value CuttingIssue.firmName carries.
+  unit       String     @db.VarChar(80)
+  /// Excel: "Date" (Auto)
+  recordDate DateTime   @map("record_date") @db.Date
+  /// Excel: "Order No" (Dropdown - orders with cutting issued to this unit)
+  orderId    String     @map("order_id") @db.Uuid
+  order      BuyerOrder @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  /// Excel: "Style No" (Auto - from the cutting issued for the order)
+  styleId    String     @map("style_id") @db.Uuid
+  style      Style      @relation(fields: [styleId], references: [id], onDelete: Restrict)
+
+  /// Excel: "Deliverable Qty" (Auto from the plan schedule, editable)
+  deliverableQty      Decimal  @default(0) @map("deliverable_qty") @db.Decimal(18, 4)
+  /// What the approved stitching plan said for this unit and date when the
+  /// row was saved, so a typed-over target can be seen for what it is.
+  /// Null when no approved plan had a line for the day.
+  deliverableFromPlan Decimal? @map("deliverable_from_plan") @db.Decimal(18, 4)
+  /// Excel: "Actual Stitched" (Manual)
+  actualStitched      Decimal  @map("actual_stitched") @db.Decimal(18, 4)
+  /// Excel: "Remaining" (Auto) = deliverableQty - actualStitched. SERVER-CALCULATED.
+  remaining           Decimal  @db.Decimal(18, 4)
+  /// Excel: "Remarks" (Text)
+  remarks             String?  @db.Text
+
+  /// Who stated the count - stamped from the login, never typed.
+  recordedById   String? @map("recorded_by_id") @db.Uuid
+  recordedByName String? @map("recorded_by_name") @db.VarChar(120)
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  deletedById String?   @map("deleted_by_id") @db.Uuid
+
+  @@index([unit, orderId, styleId])
+  @@index([recordDate])
+  @@index([orderId])
+  @@index([styleId])
+  @@index([deletedAt])
+  @@map("stitching_records")
+}
+
+/// EXCEL SHEET: "Hourly Monitoring" - one tailor, one time slot, one count.
+///
+/// A CELL OF THE GRID, NOT A ROW OF IT. The supervisor fills one slot an hour,
+/// so each cell is saved on its own the moment it is typed and a half-filled
+/// day is the normal state of the table. Clearing a cell deletes its row (the
+/// audit trail keeps what it held), which is why this table carries no
+/// soft-delete columns and can use a plain unique key.
+///
+/// The slot is the text of a value in the HourlySlot master list ("10:00",
+/// "5:30"), so the time slots are configured on the Dropdown Lists screen.
+model HourlyMonitoringEntry {
+  id String @id @default(uuid()) @db.Uuid
+
+  /// L_StitchingUnit - the unit the count was taken in.
+  unit         String     @db.VarChar(80)
+  /// Excel: "Date" (Auto)
+  entryDate    DateTime   @map("entry_date") @db.Date
+  orderId      String     @map("order_id") @db.Uuid
+  order        BuyerOrder @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  styleId      String     @map("style_id") @db.Uuid
+  style        Style      @relation(fields: [styleId], references: [id], onDelete: Restrict)
+  /// Excel: "Emp ID" (from the Employee Master) - the tailor.
+  employeeId   String     @map("employee_id") @db.Uuid
+  employee     Employee   @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  /// L_HourlySlot - "10:00", "11:00" ... "6:30".
+  slot         String     @db.VarChar(20)
+  /// Pieces this tailor stitched in this slot.
+  pcs          Decimal    @db.Decimal(18, 4)
+  /// The style's hourly target when the cell was saved, frozen so a later
+  /// change to the style does not repaint last month's grid.
+  hourlyTarget Decimal?   @map("hourly_target") @db.Decimal(10, 2)
+
+  recordedById   String? @map("recorded_by_id") @db.Uuid
+  recordedByName String? @map("recorded_by_name") @db.VarChar(120)
+
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?  @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  @@unique([entryDate, orderId, styleId, employeeId, slot], name: "hourly_cell")
+  @@index([unit, entryDate])
+  @@index([orderId])
+  @@index([styleId])
+  @@index([employeeId])
+  @@map("hourly_monitoring_entries")
+}
+
+// ===========================================================================
+//  IRONING - after stitching, before final QC
+// ===========================================================================
+
+/// How far a cutting challan's pieces have come back, stitched, to ironing.
+enum IroningReceiptStatus {
+  NOT_RECEIVED
+  PARTIALLY_RECEIVED
+  CLOSED
+}
+
+/// A pending reject was held here until the Alteration Unit existed to take
+/// it. Phase 4 converted every PENDING one into an AlterationReceipt; nothing
+/// writes this table any more.
+enum PendingRejectStatus {
+  PENDING
+  /// Taken into the Alteration Unit as a bag (see AlterationReceipt).
+  TRANSFERRED
+  /// The ironing entry it came from was deleted or corrected.
+  CANCELLED
+}
+
+/// EXCEL SHEET: none - Ironing.
+///
+/// A MOVEMENT, NOT A DAY. One row says what happened at the ironing table for
+/// one order and style from one stitching unit: pieces received from the unit,
+/// pieces ironed, pieces damaged. Any of the three may be zero - a delivery
+/// with nothing ironed yet is a row; a morning's ironing of yesterday's pieces
+/// is another. The balance is the running sum, per unit, order and style:
+///
+///     balance = received - ironed - damaged + re-ironed
+///
+/// A DAMAGED PIECE IS DECIDED ONE OF TWO WAYS. Re-iron puts it back in the
+/// balance to be ironed again; Rejected sends it to the Alteration Unit as a
+/// bag with reason "Ironing damage". Damage not yet decided is
+/// pcsDamaged - pcsReIroned - pcsRejected, and the screens keep asking.
+///
+/// PHASE 4 - WHERE THE PIECES CAME FROM (source). A stitching unit, as before;
+/// or back from External QC with reason "Iron" (RE_IRON); or altered in the
+/// Alteration Unit (ALTERATION_UNIT). Only the first names a unit. Each source
+/// is its own lane with its own balance, so a piece is never received twice.
+model IroningEntry {
+  id String @id @default(uuid()) @db.Uuid
+
+  /// "Date" (Auto)
+  entryDate DateTime      @map("entry_date") @db.Date
+  /// "Order No" (Dropdown) and "Style" (Auto)
+  orderId   String        @map("order_id") @db.Uuid
+  order     BuyerOrder    @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  styleId   String        @map("style_id") @db.Uuid
+  style     Style         @relation(fields: [styleId], references: [id], onDelete: Restrict)
+  /// "Source" (Dropdown) - stitching unit, re-iron from External QC, or the
+  /// Alteration Unit.
+  source    IroningSource @default(STITCHING_UNIT)
+  /// "From Unit" (Dropdown -> L_StitchingUnit) - where the pieces were stitched.
+  /// Set exactly when source is STITCHING_UNIT (a CHECK holds it).
+  fromUnit  String?       @map("from_unit") @db.VarChar(80)
+  /// "Ironer" (Dropdown -> employees with Designation "Ironer"). Required when
+  /// anything was ironed or damaged; a delivery alone needs no ironer.
+  ironerId  String?       @map("ironer_id") @db.Uuid
+  ironer    Employee?     @relation(fields: [ironerId], references: [id], onDelete: Restrict)
+
+  /// "Pcs Received for Ironing" (Manual)
+  pcsReceived Decimal @default(0) @map("pcs_received") @db.Decimal(18, 4)
+  /// "Pcs Ironed" (Manual)
+  pcsIroned   Decimal @default(0) @map("pcs_ironed") @db.Decimal(18, 4)
+  /// "Pcs Damaged in Ironing" (Manual)
+  pcsDamaged  Decimal @default(0) @map("pcs_damaged") @db.Decimal(18, 4)
+  /// "Damage Type" (Dropdown -> L_IroningDamage). Required when damaged > 0.
+  damageType  String? @map("damage_type") @db.VarChar(60)
+  /// Of pcsDamaged: decided "Re-iron" - back into the balance.
+  pcsReIroned Decimal @default(0) @map("pcs_re_ironed") @db.Decimal(18, 4)
+  /// Of pcsDamaged: decided "Rejected" - sent to the Alteration Unit, see
+  /// alterationReceipt.
+  pcsRejected Decimal @default(0) @map("pcs_rejected") @db.Decimal(18, 4)
+  /// "Remarks" (Text)
+  remarks     String? @db.Text
+
+  /// Before Phase 4: the reject this entry's rejected pieces raised. History.
+  pendingReject     PendingReject?
+  /// The bag this entry's rejected pieces went to the Alteration Unit in. One
+  /// per entry, its qty kept equal to pcsRejected.
+  alterationReceipt AlterationReceipt?
+
+  recordedById   String? @map("recorded_by_id") @db.Uuid
+  recordedByName String? @map("recorded_by_name") @db.VarChar(120)
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  deletedById String?   @map("deleted_by_id") @db.Uuid
+
+  @@index([fromUnit, orderId, styleId])
+  @@index([source, orderId, styleId])
+  @@index([entryDate])
+  @@index([orderId])
+  @@index([styleId])
+  @@index([ironerId])
+  @@index([deletedAt])
+  @@map("ironing_entries")
+}
+
+/// Where the pieces at the ironing table came from.
+enum IroningSource {
+  /// Stitched, from the unit named in fromUnit.
+  STITCHING_UNIT
+  /// "Re-iron": sent back by External QC with reason "Iron".
+  RE_IRON
+  /// "From Alteration Unit": altered or cleaned, on their way back to External QC.
+  ALTERATION_UNIT
+}
+
+/// Pieces rejected at ironing before the Alteration Unit existed to take them.
+///
+/// Phase 4 moved every PENDING row into the Alteration Unit as a bag (status
+/// TRANSFERRED, alterationReceipt points back here) rather than re-keying it
+/// from memory. Ironing now sends its rejects straight to the Alteration Unit,
+/// so this table is history.
+model PendingReject {
+  id String @id @default(uuid()) @db.Uuid
+
+  /// Where the reject came from. "IRONING" is the only source so far.
+  source         String        @db.VarChar(30)
+  ironingEntryId String?       @unique @map("ironing_entry_id") @db.Uuid
+  ironingEntry   IroningEntry? @relation(fields: [ironingEntryId], references: [id], onDelete: Restrict)
+
+  orderId    String              @map("order_id") @db.Uuid
+  order      BuyerOrder          @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  styleId    String              @map("style_id") @db.Uuid
+  style      Style               @relation(fields: [styleId], references: [id], onDelete: Restrict)
+  /// The stitching unit the pieces came from.
+  unit       String              @db.VarChar(80)
+  qty        Decimal             @db.Decimal(18, 4)
+  /// "Ironing damage"
+  reason     String              @db.VarChar(120)
+  /// The damage type, from the ironing entry.
+  defectType String?             @map("defect_type") @db.VarChar(60)
+  status     PendingRejectStatus @default(PENDING)
+
+  /// The Alteration Unit bag this reject was converted into.
+  alterationReceipt AlterationReceipt?
+
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?  @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  @@index([status])
+  @@index([orderId])
+  @@map("pending_rejects")
+}
+
+// ===========================================================================
+//  PHASE 4 - EXTERNAL QC, THE ALTERATION UNIT, THE REJECTED REGISTER
+// ===========================================================================
+//
+//  After ironing, an external agency checks the pieces. Every piece it is
+//  offered lands in exactly one of three boxes, and every piece in the two
+//  faulty boxes carries exactly one reason:
+//
+//      Approved      -> waits for Needle Checking (Phase 6)
+//      reason Iron   -> back to Ironing, source Re-iron
+//      any other     -> the Alteration Unit, as a bag  (never a stitching unit)
+//
+//  The Alteration Unit works each bag: altered or cleaned pieces go back to
+//  Ironing (source From Alteration Unit) and through External QC again; pieces
+//  it cannot repair go into the Rejected Register with the bag's reason.
+//
+//  Every stage balance is net - see services/finishingFlow.service.js.
+// ===========================================================================
+
+/// EXCEL SHEET: none - External QC (secondary check by an external agency).
+///
+/// One inspection of one order and style: the pieces offered and the three
+/// boxes they were sorted into, each faulty box broken down by reason.
+/// CHECK constraints hold the arithmetic:
+///
+///     approved + alteration + rejected = offered
+///     alt_alter + alt_iron + alt_defected + alt_spoiled + alt_other = alteration
+///     rej_alter + rej_iron + rej_defected + rej_spoiled + rej_other = rejected
+model ExternalQcEntry {
+  id String @id @default(uuid()) @db.Uuid
+
+  /// "Date" (Auto)
+  entryDate     DateTime   @map("entry_date") @db.Date
+  /// "Order No" (Dropdown) and "Style" (Auto)
+  orderId       String     @map("order_id") @db.Uuid
+  order         BuyerOrder @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  styleId       String     @map("style_id") @db.Uuid
+  style         Style      @relation(fields: [styleId], references: [id], onDelete: Restrict)
+  /// "Agency" (Dropdown -> Vendor Master, category External QC)
+  agencyId      String     @map("agency_id") @db.Uuid
+  agency        Vendor     @relation(fields: [agencyId], references: [id], onDelete: Restrict)
+  /// "Inspector" (Manual) - the agency's person at the table.
+  inspectorName String?    @map("inspector_name") @db.VarChar(120)
+  /// "Stitching Unit" (Dropdown -> L_StitchingUnit) - the unit whose pieces
+  /// were offered. Required on every new entry; blank on the entries made
+  /// before it existed, which the unit comparison reports as "Not recorded".
+  stitchingUnit String?    @map("stitching_unit") @db.VarChar(80)
+
+  /// "Pcs Offered" (Manual) - never more than the order's net ironed qty.
+  pcsOffered    Decimal @map("pcs_offered") @db.Decimal(18, 4)
+  /// "Approved" (Manual)
+  pcsApproved   Decimal @default(0) @map("pcs_approved") @db.Decimal(18, 4)
+  /// "Alteration" (Manual)
+  pcsAlteration Decimal @default(0) @map("pcs_alteration") @db.Decimal(18, 4)
+  /// "Rejected" (Manual)
+  pcsRejected   Decimal @default(0) @map("pcs_rejected") @db.Decimal(18, 4)
+
+  /// The Alteration box, by reason.
+  altAlter    Decimal @default(0) @map("alt_alter") @db.Decimal(18, 4)
+  altIron     Decimal @default(0) @map("alt_iron") @db.Decimal(18, 4)
+  altDefected Decimal @default(0) @map("alt_defected") @db.Decimal(18, 4)
+  altSpoiled  Decimal @default(0) @map("alt_spoiled") @db.Decimal(18, 4)
+  altOther    Decimal @default(0) @map("alt_other") @db.Decimal(18, 4)
+  /// The Rejected box, by reason.
+  rejAlter    Decimal @default(0) @map("rej_alter") @db.Decimal(18, 4)
+  rejIron     Decimal @default(0) @map("rej_iron") @db.Decimal(18, 4)
+  rejDefected Decimal @default(0) @map("rej_defected") @db.Decimal(18, 4)
+  rejSpoiled  Decimal @default(0) @map("rej_spoiled") @db.Decimal(18, 4)
+  rejOther    Decimal @default(0) @map("rej_other") @db.Decimal(18, 4)
+
+  /// "Remarks" (Text)
+  remarks String? @db.Text
+
+  /// "Checker Code(s) responsible" (optional)
+  checkers        ExternalQcCheckerLine[]
+  /// "Inspection report" (optional) - photos or PDFs.
+  attachments     ExternalQcAttachment[]
+  /// "External Secondary Checking" (optional) - the agency's inspection
+  /// report keyed line by line over the 26 inspection defects.
+  inspectionLines ExternalQcInspectionLine[]
+  /// The bags this inspection sent to the Alteration Unit.
+  bags            AlterationReceipt[]
+
+  recordedById   String? @map("recorded_by_id") @db.Uuid
+  recordedByName String? @map("recorded_by_name") @db.VarChar(120)
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  deletedById String?   @map("deleted_by_id") @db.Uuid
+
+  @@index([orderId, styleId])
+  @@index([entryDate])
+  @@index([agencyId])
+  @@index([stitchingUnit])
+  @@index([deletedAt])
+  @@map("external_qc_entries")
+}
+
+/// One checker code an External QC entry traced faulty pieces to - the
+/// number marked on the bag. Free text, because it is read off a bag; when it
+/// matches a Checker on the Employee Master (Emp ID) that employee is linked.
+model ExternalQcCheckerLine {
+  id String @id @default(uuid()) @db.Uuid
+
+  entryId     String          @map("entry_id") @db.Uuid
+  entry       ExternalQcEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  /// As written on the bag, trimmed and upper-cased.
+  checkerCode String          @map("checker_code") @db.VarChar(30)
+  employeeId  String?         @map("employee_id") @db.Uuid
+  employee    Employee?       @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  /// Faulty pieces (alteration + rejected) traced to this code.
+  pcs         Decimal         @db.Decimal(18, 4)
+
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?  @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  @@unique([entryId, checkerCode])
+  @@index([checkerCode])
+  @@index([employeeId])
+  @@map("external_qc_checker_lines")
+}
+
+/// The agency's inspection report - a photo or a PDF. The bytes are selected
+/// by exactly one read; see externalQc.service.js. Not audited: the trail
+/// would store every file a second time.
+model ExternalQcAttachment {
+  id String @id @default(uuid()) @db.Uuid
+
+  entryId   String          @map("entry_id") @db.Uuid
+  entry     ExternalQcEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  fileName  String          @map("file_name") @db.VarChar(255)
+  mimeType  String          @map("mime_type") @db.VarChar(120)
+  sizeBytes Int             @map("size_bytes")
+  data      Bytes
+
+  uploadedById   String? @map("uploaded_by_id") @db.Uuid
+  uploadedByName String? @map("uploaded_by_name") @db.VarChar(120)
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  deletedById String?   @map("deleted_by_id") @db.Uuid
+
+  @@index([entryId])
+  @@map("external_qc_attachments")
+}
+
+/// Which box of an External QC entry a bag came out of.
+enum QcBox {
+  ALTERATION
+  REJECTED
+}
+
+/// Where a bag in the Alteration Unit came from.
+enum AlterationSource {
+  /// The Alteration or Rejected box of an External QC entry.
+  EXTERNAL_QC
+  /// Rejected at the ironing table by the finishing supervisor (internal).
+  IRONING
+}
+
+/// Kept by the service from the bag's own figures, for the pending list.
+enum AlterationBagStatus {
+  /// Pieces still to be worked.
+  OPEN
+  /// Every piece altered or found not repairable.
+  CLOSED
+  /// Its source was corrected to nothing before any of it was worked.
+  CANCELLED
+}
+
+/// A BAG IN THE ALTERATION UNIT: pieces of one order and style, sent for one
+/// reason, from one place. Never typed in - each is kept equal to the figure
+/// on the entry that sent it:
+///
+///   EXTERNAL_QC  one bag per box and reason other than Iron (Alter,
+///                Defected, Spoiled, Other) on an External QC entry
+///   IRONING      one bag per ironing entry: its rejected pieces
+///
+/// pcsAltered and pcsNotRepairable are the sums of the AlterationEntries
+/// against the bag, rewritten on every change; a CHECK keeps them within qty.
+model AlterationReceipt {
+  id String @id @default(uuid()) @db.Uuid
+
+  /// The day the bag was sent - the date of the entry that sent it.
+  receivedDate DateTime         @map("received_date") @db.Date
+  source       AlterationSource
+
+  externalQcEntryId String?          @map("external_qc_entry_id") @db.Uuid
+  externalQcEntry   ExternalQcEntry? @relation(fields: [externalQcEntryId], references: [id], onDelete: Restrict)
+  box               QcBox?
+  ironingEntryId    String?          @unique @map("ironing_entry_id") @db.Uuid
+  ironingEntry      IroningEntry?    @relation(fields: [ironingEntryId], references: [id], onDelete: Restrict)
+  /// Set on the bags Phase 4 converted from Phase 3's pending rejects.
+  pendingRejectId   String?          @unique @map("pending_reject_id") @db.Uuid
+  pendingReject     PendingReject?   @relation(fields: [pendingRejectId], references: [id], onDelete: Restrict)
+
+  orderId String     @map("order_id") @db.Uuid
+  order   BuyerOrder @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  styleId String     @map("style_id") @db.Uuid
+  style   Style      @relation(fields: [styleId], references: [id], onDelete: Restrict)
+  /// The stitching unit, when the bag came from ironing and that is known.
+  unit    String?    @db.VarChar(80)
+
+  /// Alter / Defected / Spoiled / Other, or "Ironing damage". Carried into
+  /// the Rejected Register for any piece that cannot be repaired.
+  reason     String  @db.VarChar(60)
+  /// The ironing damage type, for a bag from ironing.
+  defectType String? @map("defect_type") @db.VarChar(60)
+
+  qty              Decimal             @db.Decimal(18, 4)
+  pcsAltered       Decimal             @default(0) @map("pcs_altered") @db.Decimal(18, 4)
+  pcsNotRepairable Decimal             @default(0) @map("pcs_not_repairable") @db.Decimal(18, 4)
+  status           AlterationBagStatus @default(OPEN)
+
+  entries  AlterationEntry[]
+  rejected RejectedRegisterEntry[]
+
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?  @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  @@unique([externalQcEntryId, box, reason])
+  @@index([orderId, styleId])
+  @@index([status])
+  @@index([receivedDate])
+  @@map("alteration_receipts")
+}
+
+/// EXCEL SHEET: none - Alteration Unit.
+///
+/// What the unit did with one bag on one day: pieces altered or cleaned (back
+/// to ironing), and pieces it could not repair (to the Rejected Register).
+/// Across a bag's entries, altered + not repairable never exceed the bag.
+model AlterationEntry {
+  id String @id @default(uuid()) @db.Uuid
+
+  /// "Date" (Auto)
+  entryDate DateTime          @map("entry_date") @db.Date
+  receiptId String            @map("receipt_id") @db.Uuid
+  receipt   AlterationReceipt @relation(fields: [receiptId], references: [id], onDelete: Restrict)
+  /// "Order No" and "Style" (Auto) - the bag's.
+  orderId   String            @map("order_id") @db.Uuid
+  order     BuyerOrder        @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  styleId   String            @map("style_id") @db.Uuid
+  style     Style             @relation(fields: [styleId], references: [id], onDelete: Restrict)
+
+  /// "Pcs Altered / Cleaned" (Manual)
+  pcsAltered          Decimal  @default(0) @map("pcs_altered") @db.Decimal(18, 4)
+  /// "Pcs Not Repairable" (Manual)
+  pcsNotRepairable    Decimal  @default(0) @map("pcs_not_repairable") @db.Decimal(18, 4)
+  /// Why they cannot be repaired. Required when pcsNotRepairable > 0.
+  notRepairableReason String?  @map("not_repairable_reason") @db.VarChar(200)
+  /// "Alteration Staff" (Dropdown -> employees in Department Alteration)
+  staffId             String   @map("staff_id") @db.Uuid
+  staff               Employee @relation(fields: [staffId], references: [id], onDelete: Restrict)
+  /// "Remarks" (Text)
+  remarks             String?  @db.Text
+
+  /// The Rejected Register row this entry's not-repairable pieces made.
+  rejected RejectedRegisterEntry?
+
+  recordedById   String? @map("recorded_by_id") @db.Uuid
+  recordedByName String? @map("recorded_by_name") @db.VarChar(120)
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  deletedById String?   @map("deleted_by_id") @db.Uuid
+
+  @@index([receiptId])
+  @@index([orderId, styleId])
+  @@index([entryDate])
+  @@index([staffId])
+  @@index([deletedAt])
+  @@map("alteration_entries")
+}
+
+/// The stage of the floor a piece was finally rejected at.
+enum RejectStage {
+  ALTERATION_UNIT
+}
+
+/// THE REJECTED REGISTER - pieces out of the order for good.
+///
+/// Written only by the service that owns the stage, never typed in: today
+/// that is the Alteration Unit, one row per entry with pieces not repairable,
+/// its qty kept equal to the entry's. The reason is the bag's original reason
+/// (Defected, Spoiled, Ironing damage ...), not the alteration staff's note,
+/// which is kept beside it.
+model RejectedRegisterEntry {
+  id String @id @default(uuid()) @db.Uuid
+
+  rejectDate DateTime    @map("reject_date") @db.Date
+  stage      RejectStage
+
+  orderId String     @map("order_id") @db.Uuid
+  order   BuyerOrder @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  styleId String     @map("style_id") @db.Uuid
+  style   Style      @relation(fields: [styleId], references: [id], onDelete: Restrict)
+  /// The stitching unit, when known.
+  unit    String?    @db.VarChar(80)
+
+  qty                 Decimal          @db.Decimal(18, 4)
+  /// The original reason the piece left the line.
+  reason              String           @db.VarChar(60)
+  defectType          String?          @map("defect_type") @db.VarChar(60)
+  /// Where the bag came from before the stage that rejected it.
+  origin              AlterationSource
+  notRepairableReason String?          @map("not_repairable_reason") @db.VarChar(200)
+
+  alterationEntryId   String?            @unique @map("alteration_entry_id") @db.Uuid
+  alterationEntry     AlterationEntry?   @relation(fields: [alterationEntryId], references: [id], onDelete: Restrict)
+  alterationReceiptId String?            @map("alteration_receipt_id") @db.Uuid
+  alterationReceipt   AlterationReceipt? @relation(fields: [alterationReceiptId], references: [id], onDelete: Restrict)
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  deletedById String?   @map("deleted_by_id") @db.Uuid
+
+  @@index([orderId, styleId])
+  @@index([rejectDate])
+  @@index([stage])
+  @@index([deletedAt])
+  @@map("rejected_register_entries")
+}
+
+// ===========================================================================
+//  PHASE 3 - INLINE QC
+//
+//  The workbook's "QC Size" and "QC Defects" sheets (Role Acess - QC Dept
+//  (Checker)), kept as one register with a Check Type: the two sheets carry
+//  the same row bar Operation and Size, which only a Size check has.
+//
+//  It runs beside stitching, not after it: a checker walks the line while the
+//  tailors work, so an entry draws on the cutting posted to the tailor's unit
+//  and moves no pieces. What it produces is the Action needed list - every
+//  defect found goes to the person named in Inform To, who marks it Resolved.
+// ===========================================================================
+
+enum InlineQcCheckType {
+  /// "QC Size" - Operation and Size measurement are given.
+  SIZE
+  /// "QC Defects" - workmanship; no operation or size.
+  WORKMANSHIP
+}
+
+enum InlineQcDefectStatus {
+  OPEN
+  RESOLVED
+}
+
+/// One check on one tailor's work. See inlineQc.service.js.
+model InlineQcEntry {
+  id String @id @default(uuid()) @db.Uuid
+
+  /// "Date" (Auto) - today, may be moved back, never forward.
+  entryDate DateTime          @map("entry_date") @db.Date
+  /// Size or Workmanship - which of the two workbook sheets this row is.
+  checkType InlineQcCheckType @map("check_type")
+
+  /// "Tailor Name" (Dropdown -> Employee Master, Designation Tailor)
+  tailorId String   @map("tailor_id") @db.Uuid
+  tailor   Employee @relation(fields: [tailorId], references: [id], onDelete: Restrict)
+  /// "Unit" (Auto) - the tailor's Unit / Line when the check was taken.
+  unit     String   @db.VarChar(80)
+
+  /// "Order No" (Dropdown) - orders with cutting posted to the unit.
+  orderId String     @map("order_id") @db.Uuid
+  order   BuyerOrder @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  /// "Style No" (Dropdown) - the order's styles cut for the unit.
+  styleId String     @map("style_id") @db.Uuid
+  style   Style      @relation(fields: [styleId], references: [id], onDelete: Restrict)
+
+  /// "Operation" (Dropdown -> L_Operation). Size checks only.
+  operation       String? @db.VarChar(60)
+  /// "Size" (Manual). Size checks only - "Free Size", "32 cm".
+  sizeMeasurement String? @map("size_measurement") @db.VarChar(60)
+
+  /// "Pcs Checked" (Manual)
+  pcsChecked  Decimal @map("pcs_checked") @db.Decimal(18, 4)
+  /// "Pcs Rejected" (Manual) - never more than checked.
+  pcsRejected Decimal @default(0) @map("pcs_rejected") @db.Decimal(18, 4)
+
+  /// "Defects Found" (Dropdown -> L_DefectType, several)
+  defects InlineQcDefect[]
+
+  /// "Inform To" (Dropdown) - a login holding INLINE_QC.RESOLVE. Required
+  /// when a defect is found: it is who the defects go to.
+  informToUserId String? @map("inform_to_user_id") @db.Uuid
+  informTo       User?   @relation("InlineQcInformTo", fields: [informToUserId], references: [id], onDelete: Restrict)
+  informToName   String? @map("inform_to_name") @db.VarChar(120)
+
+  remarks String? @db.Text
+
+  recordedById   String? @map("recorded_by_id") @db.Uuid
+  recordedByName String? @map("recorded_by_name") @db.VarChar(120)
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  deletedById String?   @map("deleted_by_id") @db.Uuid
+
+  @@index([entryDate])
+  @@index([unit, entryDate])
+  @@index([orderId, styleId])
+  @@index([tailorId])
+  @@index([informToUserId])
+  @@index([deletedAt])
+  @@map("inline_qc_entries")
+}
+
+/// One defect found on a check - one line on the Inform To person's Action
+/// needed list until they mark it Resolved.
+model InlineQcDefect {
+  id String @id @default(uuid()) @db.Uuid
+
+  entryId String        @map("entry_id") @db.Uuid
+  entry   InlineQcEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  /// A value of the Defect Type list.
+  defect  String        @db.VarChar(120)
+  /// Pieces found with this defect - at least one, never more than checked.
+  /// Null only on a defect recorded before counts were taken, when the check
+  /// named several defects and its rejected pieces cannot be shared out.
+  qty     Int?
+
+  status         InlineQcDefectStatus @default(OPEN)
+  resolvedAt     DateTime?            @map("resolved_at") @db.Timestamptz(3)
+  resolvedById   String?              @map("resolved_by_id") @db.Uuid
+  resolvedByName String?              @map("resolved_by_name") @db.VarChar(120)
+  /// What was done about it, in the resolver's words. Optional.
+  resolutionNote String?              @map("resolution_note") @db.VarChar(500)
+
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?  @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  @@unique([entryId, defect])
+  @@index([status])
+  @@map("inline_qc_defects")
+}
+
+// ===========================================================================
+//  PHASE 5 - FINAL QC, SPOT RECTIFICATION AND THE RECONCILIATION
+//
+//  The workbook sheets after the line and the agency that were still unbuilt:
+//  Internal Quality Check, Final Checker Report, Finished Checker, Spot
+//  Rectification-Scrap and the Reconciliation Report. External Secondary
+//  Checking's 26-line inspection grid hangs off ExternalQcEntry instead of
+//  being a register of its own, because it is the same inspection.
+//
+//  Each sheet is its own table, column for column - a 17-defect grid and a
+//  status-and-unit check have too little in common to share one. They share
+//  one service engine instead (services/productionRegister.service.js).
+//
+//  None of them moves pieces. Counts are whole pieces (INTEGER): a bag is not
+//  divisible, and the validators refuse 2.5 rather than round it. Every
+//  Formula column is worked out by domain/quality.js, stored beside what was
+//  typed and held again by a CHECK constraint.
+// ===========================================================================
+
+/// EXCEL SHEET: "Internal Quality Check" - Finishing & Trimming, hourly basis
+/// (Role Acess - QC Dept (Checker))
+model InternalQualityCheck {
+  id String @id @default(uuid()) @db.Uuid
+
+  /// "Date" (Auto)
+  recordDate DateTime   @map("record_date") @db.Date
+  /// "Order No" (Dropdown) and "Style No" (Auto)
+  orderId    String     @map("order_id") @db.Uuid
+  order      BuyerOrder @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  styleId    String     @map("style_id") @db.Uuid
+  style      Style      @relation(fields: [styleId], references: [id], onDelete: Restrict)
+
+  /// "Stitching Unit" (Dropdown -> L_StitchingUnit)
+  unitName  String   @map("unit_name") @db.VarChar(120)
+  /// "Checker Code" (Dropdown -> Employee Master Emp ID)
+  checkerId String   @map("checker_id") @db.Uuid
+  checker   Employee @relation(fields: [checkerId], references: [id], onDelete: Restrict)
+
+  /// "Total Pcs Checked" (Manual)
+  totalPcsChecked Int @map("total_pcs_checked")
+  /// "Total Defect Pcs" = SUM(defects.qty). SERVER-CALCULATED - never more
+  /// than checked.
+  totalDefectPcs  Int @map("total_defect_pcs")
+
+  /// "Defect Type" (Dropdown -> L_DefectType) - one line per type found,
+  /// each with its own count. A check rarely finds only one kind of fault.
+  defects InternalQualityDefect[]
+
+  /// "Status" (Dropdown -> L_StatusQC: Approved / Rejected / Alteration)
+  qcStatus              String  @map("qc_status") @db.VarChar(40)
+  /// "Transferred Back To Unit" (Dropdown, required if Rejected)
+  transferredBackToUnit String? @map("transferred_back_to_unit") @db.VarChar(120)
+
+  remarks String? @db.Text
+
+  recordedById   String? @map("recorded_by_id") @db.Uuid
+  recordedByName String? @map("recorded_by_name") @db.VarChar(120)
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  deletedById String?   @map("deleted_by_id") @db.Uuid
+
+  @@index([orderId, styleId])
+  @@index([checkerId])
+  @@index([recordDate])
+  @@index([deletedAt])
+  @@map("internal_quality_checks")
+}
+
+/// One defect type found on an Internal Quality Check, and how many pieces
+/// had it. The lines are replaced as a set whenever the check is saved.
+model InternalQualityDefect {
+  id String @id @default(uuid()) @db.Uuid
+
+  checkId String               @map("check_id") @db.Uuid
+  check   InternalQualityCheck @relation(fields: [checkId], references: [id], onDelete: Cascade)
+
+  lineNo     Int    @map("line_no")
+  /// A value of L_DefectType.
+  defectType String @map("defect_type") @db.VarChar(120)
+  /// Pieces with this defect - at least one.
+  qty        Int
+
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?  @map("created_by_id") @db.Uuid
+
+  @@unique([checkId, lineNo])
+  @@unique([checkId, defectType])
+  @@index([defectType])
+  @@map("internal_quality_defects")
+}
+
+/// EXCEL SHEET: "Final Checker Report" - Internal Record
+/// (Role Acess - QC Dept (Checker))
+///
+/// The sheet carries no order column; the order is optional here and only
+/// fills the style. Not to be confused with the Checker Report under
+/// Reports, which reads External QC's checker codes.
+model FinalCheckerReport {
+  id String @id @default(uuid()) @db.Uuid
+
+  /// "Date" (Auto)
+  recordDate DateTime @map("record_date") @db.Date
+
+  /// "Checker Code" (Auto) and "Name" (Dropdown) - one employee.
+  checkerId String   @map("checker_id") @db.Uuid
+  checker   Employee @relation(fields: [checkerId], references: [id], onDelete: Restrict)
+
+  orderId String?     @map("order_id") @db.Uuid
+  order   BuyerOrder? @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  /// "Style No" (Auto from the order, or chosen)
+  styleId String      @map("style_id") @db.Uuid
+  style   Style       @relation(fields: [styleId], references: [id], onDelete: Restrict)
+
+  /// "Total Pcs Checked" (Manual)
+  totalPcsChecked Int @map("total_pcs_checked")
+  /// "Total Defect" (Manual) - never more than checked.
+  totalDefect     Int @map("total_defect")
+
+  /// The unlabelled L_DefectType dropdown beside the sheet's last column.
+  defectType String? @map("defect_type") @db.VarChar(120)
+
+  remarks String? @db.Text
+
+  recordedById   String? @map("recorded_by_id") @db.Uuid
+  recordedByName String? @map("recorded_by_name") @db.VarChar(120)
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  deletedById String?   @map("deleted_by_id") @db.Uuid
+
+  @@index([orderId])
+  @@index([styleId])
+  @@index([checkerId])
+  @@index([recordDate])
+  @@index([deletedAt])
+  @@map("final_checker_reports")
+}
+
+/// EXCEL SHEET: "Finished Checker" - a defect count per defect type
+/// (Role Acess - QC Dept (Checker))
+model FinishedCheckerRecord {
+  id String @id @default(uuid()) @db.Uuid
+
+  /// "Date" (Auto)
+  recordDate DateTime   @map("record_date") @db.Date
+  /// "Order No" (Dropdown)
+  orderId    String     @map("order_id") @db.Uuid
+  order      BuyerOrder @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  styleId    String     @map("style_id") @db.Uuid
+  style      Style      @relation(fields: [styleId], references: [id], onDelete: Restrict)
+
+  /// "Checker Code" (Auto) and "Name" (Dropdown)
+  checkerId String   @map("checker_id") @db.Uuid
+  checker   Employee @relation(fields: [checkerId], references: [id], onDelete: Restrict)
+
+  /// "Checked Psc" (Manual)
+  checkedPcs Int @map("checked_pcs")
+
+  // The seventeen defect columns, in the sheet's order (Manual).
+  untrimmedThread Int @default(0) @map("untrimmed_thread")
+  handleOut       Int @default(0) @map("handle_out")
+  handleSize      Int @default(0) @map("handle_size")
+  handleAlter     Int @default(0) @map("handle_alter")
+  withoutLabel    Int @default(0) @map("without_label")
+  slantedLabel    Int @default(0) @map("slanted_label")
+  doubleLupi      Int @default(0) @map("double_lupi")
+  withoutLupi     Int @default(0) @map("without_lupi")
+  wrongSideLupi   Int @default(0) @map("wrong_side_lupi")
+  weavingDefect   Int @default(0) @map("weaving_defect")
+  cutHole         Int @default(0) @map("cut_hole")
+  improperHem     Int @default(0) @map("improper_hem")
+  doubleStitch    Int @default(0) @map("double_stitch")
+  withoutStitch   Int @default(0) @map("without_stitch")
+  torn            Int @default(0)
+  stain           Int @default(0)
+  alter           Int @default(0)
+
+  /// "Projected" = SUM(defect columns). SERVER-CALCULATED.
+  totalDefects Int     @map("total_defects")
+  /// "Total pieces passed" = Checked Psc - Projected. SERVER-CALCULATED.
+  piecesPassed Int     @map("pieces_passed")
+  /// "Defects %" = Projected / Checked Psc, as a fraction. SERVER-CALCULATED.
+  defectPct    Decimal @map("defect_pct") @db.Decimal(9, 6)
+
+  remarks String? @db.Text
+
+  recordedById   String? @map("recorded_by_id") @db.Uuid
+  recordedByName String? @map("recorded_by_name") @db.VarChar(120)
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  deletedById String?   @map("deleted_by_id") @db.Uuid
+
+  @@index([orderId, styleId])
+  @@index([checkerId])
+  @@index([recordDate])
+  @@index([deletedAt])
+  @@map("finished_checker_records")
+}
+
+/// EXCEL SHEET: "External Secondary Checking" - Inspection Report
+/// (Role Acess - QC Dept (External Agency))
+///
+/// One line of the agency's inspection grid: a defect from L_InspDefect26 and
+/// its count by severity. Total Inspection Qty is the entry's Pcs Offered;
+/// the report's totals block is worked out from the lines on every read.
+model ExternalQcInspectionLine {
+  id String @id @default(uuid()) @db.Uuid
+
+  entryId String          @map("entry_id") @db.Uuid
+  entry   ExternalQcEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+
+  lineNo     Int     @map("line_no")
+  /// "Particulars" (Auto -> L_InspDefect26)
+  particular String  @db.VarChar(150)
+  critical   Int     @default(0)
+  major      Int     @default(0)
+  minor      Int     @default(0)
+  /// "Total" = Critical + Major + Minor. SERVER-CALCULATED.
+  total      Int     @default(0)
+  remark     String? @db.VarChar(500)
+
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?  @map("created_by_id") @db.Uuid
+
+  @@unique([entryId, lineNo])
+  @@unique([entryId, particular])
+  @@map("external_qc_inspection_lines")
+}
+
+/// EXCEL SHEET: "Spot Rectification-Scrap" - Spot Rectification & Scrap /
+/// Online Sale (Role Acess - QC / Packing Dept)
+model SpotRectification {
+  id String @id @default(uuid()) @db.Uuid
+
+  /// "Date" (Auto)
+  recordDate DateTime   @map("record_date") @db.Date
+  orderId    String     @map("order_id") @db.Uuid
+  order      BuyerOrder @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  styleId    String     @map("style_id") @db.Uuid
+  style      Style      @relation(fields: [styleId], references: [id], onDelete: Restrict)
+
+  /// "Qty Received for Rectification" (Manual)
+  qtyReceived   Int @map("qty_received")
+  /// "Sold Online-Domestic Qty" (Manual)
+  soldOnlineQty Int @default(0) @map("sold_online_qty")
+  /// "Scrap Qty" (Manual)
+  scrapQty      Int @default(0) @map("scrap_qty")
+
+  /// The order's quantity for this style, frozen when the record was saved.
+  orderQty Decimal @map("order_qty") @db.Decimal(18, 4)
+  /// "Scrap % of Consignment" = Scrap Qty / Order Qty. SERVER-CALCULATED.
+  scrapPct Decimal @map("scrap_pct") @db.Decimal(9, 6)
+
+  /// "Authorised By" (Dropdown -> L_AuthorisedBy)
+  authorisedBy String? @map("authorised_by") @db.VarChar(120)
+
+  remarks String? @db.Text
+
+  recordedById   String? @map("recorded_by_id") @db.Uuid
+  recordedByName String? @map("recorded_by_name") @db.VarChar(120)
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  deletedById String?   @map("deleted_by_id") @db.Uuid
+
+  @@index([orderId, styleId])
+  @@index([recordDate])
+  @@index([deletedAt])
+  @@map("spot_rectifications")
+}
+
+/// EXCEL SHEET: "Reconciliation Report" - Cutting / Stitching / Packing
+/// Reconciliation (Role Acess - Planning Dept (GM))
+///
+/// Only the decision is stored: the status and the remarks. Every count on
+/// the sheet is Auto - read from the cutting issues and the registers each
+/// time the report is opened - so a figure here can never disagree with the
+/// register it came from. One report per order and style (a partial unique
+/// index in the migration holds it among rows not deleted).
+model ReconciliationReport {
+  id String @id @default(uuid()) @db.Uuid
+
+  orderId String     @map("order_id") @db.Uuid
+  order   BuyerOrder @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  styleId String     @map("style_id") @db.Uuid
+  style   Style      @relation(fields: [styleId], references: [id], onDelete: Restrict)
+
+  /// "Status" (Dropdown -> L_StatusRecon: Matched / Variance Found)
+  reconStatus String  @map("recon_status") @db.VarChar(40)
+  remarks     String? @db.Text
+
+  recordedById   String? @map("recorded_by_id") @db.Uuid
+  recordedByName String? @map("recorded_by_name") @db.VarChar(120)
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  deletedById String?   @map("deleted_by_id") @db.Uuid
+
+  @@index([orderId, styleId])
+  @@index([deletedAt])
+  @@map("reconciliation_reports")
+}
+
+// ===========================================================================
+//  PHASE 6 - NEEDLE CHECKING, PACKING, DISPATCH
+//
+//  The pieces External QC approved, to the buyer:
+//
+//      External QC approved -> Needle Checking (size assortment cartons)
+//                           -> Packing (the packing details, box by box)
+//                           -> Dispatch (order-wise)
+//
+//      needle-checked      never more than External QC approved  (order, style)
+//      packed              never more than needle-checked        (order, style, colour)
+//      on a dispatch       never more than packed                (order, style)
+//
+//  All arithmetic is in src/domain/shipping.js; the lock and the checks in
+//  shippingFlow.service.js.
+// ===========================================================================
+
+/// EXCEL SHEET: Needle Checking - "Size Assortment Carton".
+///
+/// One row of the sheet: a number of cartons of one colour packed to one
+/// size assortment, checked through the needle detector. The Order No and
+/// Style are chosen once at the top of the sheet. "Carton" (Auto) is the
+/// range of carton numbers the row covers - 1-10, 11-15 - given when the row
+/// is made, on from the highest number of the order and style, and stored:
+/// the cartons are labelled with it, so deleting a row leaves a gap rather
+/// than renumbering the rows after it.
+model NeedleCheckCarton {
+  id String @id @default(uuid()) @db.Uuid
+
+  /// The day the cartons were checked (Auto).
+  checkDate DateTime   @map("check_date") @db.Date
+  /// "Order No" / "Style" - at the top of the sheet.
+  orderId   String     @map("order_id") @db.Uuid
+  order     BuyerOrder @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  styleId   String     @map("style_id") @db.Uuid
+  style     Style      @relation(fields: [styleId], references: [id], onDelete: Restrict)
+  /// The row's place on the sheet: 1, 2, 3 ... within the order and style.
+  seq       Int
+
+  /// "Carton Qty" (Manual) - cartons packed to this assortment.
+  cartonQty    Int      @map("carton_qty")
+  /// "Carton" (Auto) - the first and last carton numbers of the row.
+  cartonFrom   Int?     @map("carton_from")
+  cartonTo     Int?     @map("carton_to")
+  /// "Color" (Dropdown) - the order's colours for the style.
+  colorCode    String?  @map("color_code") @db.VarChar(60)
+  /// "Size 1" .. "Size 10" (Manual) - pieces of each size in ONE carton.
+  size1        Int      @default(0) @map("size_1")
+  size2        Int      @default(0) @map("size_2")
+  size3        Int      @default(0) @map("size_3")
+  size4        Int      @default(0) @map("size_4")
+  size5        Int      @default(0) @map("size_5")
+  size6        Int      @default(0) @map("size_6")
+  size7        Int      @default(0) @map("size_7")
+  size8        Int      @default(0) @map("size_8")
+  size9        Int      @default(0) @map("size_9")
+  size10       Int      @default(0) @map("size_10")
+  /// "Weight" (Manual) - kg, one carton.
+  weightKg     Decimal? @map("weight_kg") @db.Decimal(10, 3)
+  /// "Pcs/Carton" (Formula) - Size 1 + ... + Size 10.
+  pcsPerCarton Int      @map("pcs_per_carton")
+  /// Pcs/Carton x Carton Qty - the pieces the row passes on to packing.
+  totalPcs     Decimal  @map("total_pcs") @db.Decimal(18, 4)
+  /// "Sign." (Manual) - who checked and signed for the cartons.
+  signedBy     String   @map("signed_by") @db.VarChar(120)
+
+  recordedById   String? @map("recorded_by_id") @db.Uuid
+  recordedByName String? @map("recorded_by_name") @db.VarChar(120)
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  deletedById String?   @map("deleted_by_id") @db.Uuid
+
+  @@index([orderId, styleId])
+  @@index([checkDate])
+  @@index([deletedAt])
+  @@map("needle_check_cartons")
+}
+
+/// EXCEL SHEET: Packing - "Packing Details".
+///
+/// One line of the packing list: a run of boxes of one colour, each holding
+/// the same pieces. Qty = Packing x Boxes; N.W, G.W and CBM are worked out
+/// from the per-box figures when read (src/domain/shipping.js), never stored.
+/// Total packed of a colour never exceeds what Needle Checking passed of it.
+model PackingEntry {
+  id String @id @default(uuid()) @db.Uuid
+
+  /// The day it was packed (Auto).
+  packDate    DateTime   @map("pack_date") @db.Date
+  /// "Box No" (Manual) - e.g. 1-20.
+  boxNo       String     @map("box_no") @db.VarChar(40)
+  /// "OrderNo" (Dropdown), "Style No." (Dropdown)
+  orderId     String     @map("order_id") @db.Uuid
+  order       BuyerOrder @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  styleId     String     @map("style_id") @db.Uuid
+  style       Style      @relation(fields: [styleId], references: [id], onDelete: Restrict)
+  /// "Color" (Dropdown) - the colours Needle Checking passed.
+  colorCode   String?    @map("color_code") @db.VarChar(60)
+  /// The dispatch these boxes go on - set when a dispatch takes them, cleared
+  /// when it is deleted. A line goes on one dispatch, whole.
+  dispatchId  String?    @map("dispatch_id") @db.Uuid
+  dispatch    Dispatch?  @relation(fields: [dispatchId], references: [id], onDelete: SetNull)
+  /// "Packing" (Manual) - pieces in each box.
+  pcsPerBox   Int        @map("pcs_per_box")
+  /// "Boxes" (Manual)
+  boxesPacked Int        @map("boxes_packed")
+  /// "Qty (In pcs)" (Formula) - Packing x Boxes.
+  pcsPacked   Decimal    @map("pcs_packed") @db.Decimal(18, 4)
+  /// "N.W per Box" / "G.W per Box" (Manual) - kg.
+  nwPerBoxKg  Decimal?   @map("nw_per_box_kg") @db.Decimal(10, 3)
+  gwPerBoxKg  Decimal?   @map("gw_per_box_kg") @db.Decimal(10, 3)
+  /// "Dim (in cms)" L / W / H (Manual) - one box.
+  lengthCm    Decimal?   @map("length_cm") @db.Decimal(8, 2)
+  widthCm     Decimal?   @map("width_cm") @db.Decimal(8, 2)
+  heightCm    Decimal?   @map("height_cm") @db.Decimal(8, 2)
+  /// "Remarks" (Text)
+  remarks     String?    @db.Text
+
+  recordedById   String? @map("recorded_by_id") @db.Uuid
+  recordedByName String? @map("recorded_by_name") @db.VarChar(120)
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  deletedById String?   @map("deleted_by_id") @db.Uuid
+
+  @@index([orderId, styleId])
+  @@index([packDate])
+  @@index([dispatchId])
+  @@index([deletedAt])
+  @@map("packing_entries")
+}
+
+/// A dispatch's state, chosen on the screen.
+enum DispatchStatus {
+  /// Made ready, not yet left. Its totals follow the packing until it goes.
+  PENDING
+  /// Left the factory. The order counts these pieces as shipped.
+  DISPATCHED
+  /// The buyer has it.
+  DELIVERED
+}
+
+/// EXCEL SHEET: Dispatch.
+///
+/// One order going out. The buyer, the container and the shipment details
+/// come from the order (and its buyer and approved plan) and are kept as
+/// printed; Total Boxes and Total Qty come from the packing - everything of
+/// the order packed and on no other dispatch, one line per style.
+model Dispatch {
+  id String @id @default(uuid()) @db.Uuid
+
+  /// Dispatch No (Auto) - DSP-0001
+  dispatchNo   String         @unique @map("dispatch_no") @db.VarChar(40)
+  /// "Date" (Auto) - today; may be moved back, never forward.
+  dispatchDate DateTime       @map("dispatch_date") @db.Date
+  /// "Order No" (Dropdown)
+  orderId      String         @map("order_id") @db.Uuid
+  order        BuyerOrder     @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  /// "Buyer" (Formula - from the order)
+  buyerName    String?        @map("buyer_name") @db.VarChar(150)
+  /// "Container No" (Formula - from the order's approved plan, else the order)
+  containerNo  String?        @map("container_no") @db.VarChar(40)
+  /// "Invoice No" (Manual)
+  invoiceNo    String?        @map("invoice_no") @db.VarChar(60)
+  /// "Total Boxes" / "Total Qty" (Auto - from packing): the lines' sums.
+  totalBoxes   Int            @map("total_boxes")
+  totalPcs     Decimal        @map("total_pcs") @db.Decimal(18, 4)
+  /// "Ship Mode" (Dropdown -> L_ShipMode) - the order's, unless changed.
+  shipMode     String?        @map("ship_mode") @db.VarChar(40)
+  /// "Carrier / AWB-BL No" (Manual)
+  carrierRef   String?        @map("carrier_ref") @db.VarChar(120)
+  /// "ETA" (Manual)
+  eta          DateTime?      @db.Date
+  /// "Status" (Dropdown) - Pending / Dispatched / Delivered
+  status       DispatchStatus @default(PENDING)
+  /// "Remarks" (Text)
+  remarks      String?        @db.Text
+
+  /// The buyer's shipment details and address, from the buyer and the order,
+  /// as they stood when the dispatch was made.
+  buyerPoNo          String? @map("buyer_po_no") @db.VarChar(60)
+  buyerAddress       String? @map("buyer_address") @db.Text
+  shipTo             String? @map("ship_to") @db.Text
+  consigneeName      String? @map("consignee_name") @db.VarChar(200)
+  consigneeAddress   String? @map("consignee_address") @db.Text
+  notifyPartyName    String? @map("notify_party_name") @db.VarChar(200)
+  notifyPartyAddress String? @map("notify_party_address") @db.Text
+  portOfDischarge    String? @map("port_of_discharge") @db.VarChar(120)
+  finalDestination   String? @map("final_destination") @db.VarChar(120)
+  priceTerms         String? @map("price_terms") @db.VarChar(150)
+  freightTerms       String? @map("freight_terms") @db.VarChar(40)
+
+  lines          DispatchLine[]
+  /// The packing lines it took - what its packing list prints.
+  packingEntries PackingEntry[]
+
+  recordedById   String? @map("recorded_by_id") @db.Uuid
+  recordedByName String? @map("recorded_by_name") @db.VarChar(120)
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  deletedById String?   @map("deleted_by_id") @db.Uuid
+
+  @@index([orderId])
+  @@index([containerNo])
+  @@index([dispatchDate])
+  @@index([status])
+  @@index([deletedAt])
+  @@map("dispatches")
+}
+
+/// One style of the dispatch's order: the packed pieces and boxes it carries.
+model DispatchLine {
+  id String @id @default(uuid()) @db.Uuid
+
+  dispatchId String     @map("dispatch_id") @db.Uuid
+  dispatch   Dispatch   @relation(fields: [dispatchId], references: [id], onDelete: Cascade)
+  orderId    String     @map("order_id") @db.Uuid
+  order      BuyerOrder @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  styleId    String     @map("style_id") @db.Uuid
+  style      Style      @relation(fields: [styleId], references: [id], onDelete: Restrict)
+
+  pcs   Decimal @db.Decimal(18, 4)
+  boxes Int
+
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?  @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  @@unique([dispatchId, orderId, styleId])
+  @@index([orderId, styleId])
+  @@map("dispatch_lines")
+}
+
+// ===========================================================================
+//  NOTIFICATIONS  (session: gap-work / Odoo-Zoho comparison)
+// ===========================================================================
+
+/// One thing one person should know about - "PO RF-012 is waiting for your
+/// approval", "your quotation QT-044 was rejected".
+///
+/// IN-APP IS THE RECORD; email and WhatsApp are deliveries OF it. Each row
+/// carries its own delivery state per channel, so a dispatcher that dies half
+/// way resumes from the table (an outbox) rather than from memory, and a
+/// message is never sent twice for one row.
+///
+/// Written by services/notification.service.js only. Approval events arrive
+/// through a Prisma extension on approval_history (config/prisma.js), AFTER
+/// the transaction that wrote them has committed - a notification about an
+/// approval that rolled back would be a lie.
+model Notification {
+  id     String @id @default(uuid()) @db.Uuid
+  userId String @map("user_id") @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  /// APPROVAL_REQUESTED, APPROVED, REJECTED, CANCELLED, TNA_OVERDUE ... -
+  /// free text so a new kind needs no migration.
+  kind  String  @db.VarChar(40)
+  title String  @db.VarChar(200)
+  body  String? @db.Text
+  /// The in-app route to open, e.g. "/purchase-orders/<id>".
+  link  String? @db.VarChar(300)
+
+  documentType String? @map("document_type") @db.VarChar(40)
+  documentId   String? @map("document_id") @db.Uuid
+  documentNo   String? @map("document_no") @db.VarChar(60)
+
+  /// Makes a notification idempotent per person: a daily job that runs twice
+  /// writes one row, not two. Null means "never deduplicate".
+  dedupeKey String? @map("dedupe_key") @db.VarChar(200)
+
+  readAt DateTime? @map("read_at") @db.Timestamptz(3)
+
+  /// Cleared from the bell by its owner. The row stays, so the dedupeKey
+  /// still stops a replayed event from bringing it back.
+  dismissedAt DateTime? @map("dismissed_at") @db.Timestamptz(3)
+
+  /// PENDING -> SENT | FAILED, or SKIPPED when the channel is not configured
+  /// or the person has not asked for it.
+  emailStatus       String    @default("SKIPPED") @map("email_status") @db.VarChar(12)
+  whatsappStatus    String    @default("SKIPPED") @map("whatsapp_status") @db.VarChar(12)
+  deliveryAttempts  Int       @default(0) @map("delivery_attempts")
+  lastDeliveryError String?   @map("last_delivery_error") @db.Text
+  deliveredAt       DateTime? @map("delivered_at") @db.Timestamptz(3)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@unique([userId, dedupeKey])
+  @@index([userId, readAt])
+  @@index([userId, createdAt])
+  @@index([emailStatus])
+  @@index([whatsappStatus])
+  @@index([documentType, documentId])
+  @@map("notifications")
+}
+
+// ===========================================================================
+//  STYLE COSTING  (session: gap-work / Odoo-Zoho comparison)
+// ===========================================================================
+
+/// The FOB cost sheet of a style - what one bag costs to make, and the price
+/// that has to be quoted to earn the intended margin.
+///
+///   material    = SUM(line.consumption x (1 + wastage) x rate)      per piece
+///   conversion  = cmt + print + dye/wash + other                      per piece
+///   base        = material + conversion
+///   overhead    = base x overheadPct
+///   rejection   = (base + overhead) x rejectionPct
+///   totalCost   = base + overhead + rejection
+///   fobInr      = totalCost / (1 - marginPct - commissionPct)
+///   fobPrice    = fobInr / exchangeRate      (in the quoting currency)
+///
+/// Margin and commission are fractions of the SELLING price, which is how an
+/// export house states them: "12% margin" means 12% of FOB, not 12% on cost.
+/// Every derived figure is computed in domain/costing.js and stored, so a
+/// report reads what was signed rather than re-deriving it from rates that
+/// have since moved.
+///
+/// VERSIONED. A sheet is DRAFT while being worked, PENDING_APPROVAL once
+/// submitted, and APPROVED when the Director signs it - after which it never
+/// changes. A new costing is a new version, copied from the last.
+model StyleCostSheet {
+  id String @id @default(uuid()) @db.Uuid
+
+  /// CS-0001, from document_sequences.
+  costSheetNo String @unique @map("cost_sheet_no") @db.VarChar(40)
+
+  styleId String @map("style_id") @db.Uuid
+  style   Style  @relation(fields: [styleId], references: [id], onDelete: Restrict)
+  version Int
+
+  /// Optional - a costing done for one particular order rather than for the
+  /// style in general.
+  orderId String?     @map("order_id") @db.Uuid
+  order   BuyerOrder? @relation(fields: [orderId], references: [id], onDelete: SetNull)
+
+  costDate DateTime @map("cost_date") @db.Date
+  /// DRAFT | PENDING_APPROVAL | APPROVED | REJECTED | SUPERSEDED
+  status   String   @default("DRAFT") @db.VarChar(20)
+
+  /// The currency the FOB is quoted in, and rupees per unit of it.
+  currency     String   @default("USD") @db.VarChar(10)
+  exchangeRate Decimal  @default(1) @map("exchange_rate") @db.Decimal(18, 6)
+  /// The buyer's target price, when they gave one - in `currency`.
+  targetPrice  Decimal? @map("target_price") @db.Decimal(18, 4)
+
+  /// Conversion costs per piece, in rupees. Typed.
+  cmtCost        Decimal @default(0) @map("cmt_cost") @db.Decimal(18, 4)
+  printCost      Decimal @default(0) @map("print_cost") @db.Decimal(18, 4)
+  dyeWashCost    Decimal @default(0) @map("dye_wash_cost") @db.Decimal(18, 4)
+  otherCost      Decimal @default(0) @map("other_cost") @db.Decimal(18, 4)
+  otherCostLabel String? @map("other_cost_label") @db.VarChar(120)
+
+  /// Fractions (0.08 = 8%). Typed.
+  overheadPct   Decimal @default(0) @map("overhead_pct") @db.Decimal(9, 6)
+  rejectionPct  Decimal @default(0) @map("rejection_pct") @db.Decimal(9, 6)
+  commissionPct Decimal @default(0) @map("commission_pct") @db.Decimal(9, 6)
+  marginPct     Decimal @default(0) @map("margin_pct") @db.Decimal(9, 6)
+
+  // --- SERVER-CALCULATED, per piece, rupees unless stated ------------------
+  materialCost     Decimal? @map("material_cost") @db.Decimal(18, 4)
+  conversionCost   Decimal  @default(0) @map("conversion_cost") @db.Decimal(18, 4)
+  overheadAmount   Decimal? @map("overhead_amount") @db.Decimal(18, 4)
+  rejectionAmount  Decimal? @map("rejection_amount") @db.Decimal(18, 4)
+  totalCost        Decimal? @map("total_cost") @db.Decimal(18, 4)
+  commissionAmount Decimal? @map("commission_amount") @db.Decimal(18, 4)
+  marginAmount     Decimal? @map("margin_amount") @db.Decimal(18, 4)
+  fobInr           Decimal? @map("fob_inr") @db.Decimal(18, 4)
+  /// In `currency`. Null while any material line is unpriced.
+  fobPrice         Decimal? @map("fob_price") @db.Decimal(18, 4)
+  /// The margin actually earned if the buyer pays `targetPrice`, as a fraction.
+  marginAtTarget   Decimal? @map("margin_at_target") @db.Decimal(9, 6)
+
+  submittedAt     DateTime? @map("submitted_at") @db.Timestamptz(3)
+  approvedAt      DateTime? @map("approved_at") @db.Timestamptz(3)
+  approvedById    String?   @map("approved_by_id") @db.Uuid
+  approvedByName  String?   @map("approved_by_name") @db.VarChar(120)
+  rejectionReason String?   @map("rejection_reason") @db.Text
+  remarks         String?   @db.Text
+
+  lines StyleCostSheetLine[]
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  deletedById String?   @map("deleted_by_id") @db.Uuid
+
+  @@unique([styleId, version])
+  @@index([styleId])
+  @@index([orderId])
+  @@index([status])
+  @@index([deletedAt])
+  @@map("style_cost_sheets")
+}
+
+/// One material on a cost sheet - copied from the BOM when the sheet is made,
+/// so a later BOM edit does not move a figure somebody has signed. Lines may
+/// also be added by hand for things the BOM does not carry.
+model StyleCostSheetLine {
+  id          String         @id @default(uuid()) @db.Uuid
+  costSheetId String         @map("cost_sheet_id") @db.Uuid
+  costSheet   StyleCostSheet @relation(fields: [costSheetId], references: [id], onDelete: Cascade)
+  lineNo      Int            @map("line_no")
+
+  /// The BOM line this was copied from; null for a line added by hand.
+  bomLineNo       Int?    @map("bom_line_no")
+  itemCategory    String  @map("item_category") @db.VarChar(60)
+  subCategory     String? @map("sub_category") @db.VarChar(60)
+  accessoriesItem String? @map("accessories_item") @db.VarChar(80)
+  /// Retired: no longer read or written. Kept so the values entered before
+  /// it was retired stay in the database.
+  accessoryType   String? @map("accessory_type") @db.VarChar(120)
+  colorCode       String? @map("color_code") @db.VarChar(60)
+  description     String? @db.VarChar(200)
+  uom             String  @db.VarChar(20)
+
+  /// Per piece, before wastage. Typed or copied from the BOM.
+  consumption      Decimal  @db.Decimal(12, 4)
+  wastagePct       Decimal  @default(0) @map("wastage_pct") @db.Decimal(9, 6)
+  /// SERVER-CALCULATED. consumption x (1 + wastagePct).
+  grossConsumption Decimal  @map("gross_consumption") @db.Decimal(14, 6)
+  /// Rupees per UOM. Null until somebody prices it.
+  rate             Decimal? @db.Decimal(18, 4)
+  /// Where the suggested rate came from - "PO RF-012/1, 12-09-2026" - or
+  /// "manual". A rate is only as good as its source.
+  rateSource       String?  @map("rate_source") @db.VarChar(200)
+  /// SERVER-CALCULATED. grossConsumption x rate. Null while unpriced.
+  amount           Decimal? @db.Decimal(18, 4)
+
+  @@unique([costSheetId, lineNo])
+  @@index([costSheetId])
+  @@map("style_cost_sheet_lines")
+}
+
+// ===========================================================================
+//  app-si-eb: FIFO COST LAYERS
+// ===========================================================================
+
+/// ONE RECEIPT'S WORTH OF STOCK AT ITS OWN COST - THE FIFO LAYER.
+///
+/// ---------------------------------------------------------------------------
+///  THE POLICY (docs/STOCK-VALUATION-POLICY.md)
+///
+///  Stock is valued FIRST IN, FIRST OUT. Every IN movement opens a layer at
+///  its own rate; every OUT consumes the OLDEST layers at that (item,
+///  location) first, and the ledger row records the cost of exactly the
+///  layers it consumed. A transfer (store -> cutting floor, store -> dye house)
+///  carries its consumed layers across unchanged, KEEPING THEIR ORIGINAL
+///  `layerDate`, so moving cloth between locations never makes it younger or
+///  changes its cost.
+///
+///  `stock_balances.avg_rate` and `value` are now DERIVED FROM THE LAYERS:
+///  value = SUM(qty_remaining x rate), and avg_rate is that value over the
+///  quantity. The ledger remains the truth for quantity; the layers are the
+///  truth for cost.
+///
+///  OPENING LAYERS. The FIFO migration opened one layer per (item, location)
+///  holding stock on the day, at the weighted average the system used before.
+///  Nothing before that date is re-costed - an append-only ledger is not
+///  rewritten - and `isOpening` marks those layers so the cut-over is visible.
+/// ---------------------------------------------------------------------------
+model StockCostLayer {
+  id       String        @id @default(uuid()) @db.Uuid
+  itemId   String        @map("item_id") @db.Uuid
+  item     InventoryItem @relation(fields: [itemId], references: [id], onDelete: Restrict)
+  location String        @db.VarChar(80)
+  rollId   String?       @map("roll_id") @db.Uuid
+
+  /// The FIFO key: when this cost first entered the company. Carried through
+  /// transfers unchanged.
+  layerDate DateTime @map("layer_date") @db.Date
+
+  /// The IN movement that opened this layer. Null only on opening layers.
+  sourceLedgerId   String?      @map("source_ledger_id") @db.Uuid
+  sourceLedger     StockLedger? @relation("LayerSource", fields: [sourceLedgerId], references: [id], onDelete: Restrict)
+  sourceDocumentNo String       @map("source_document_no") @db.VarChar(60)
+
+  qtyIn        Decimal @map("qty_in") @db.Decimal(18, 4)
+  qtyRemaining Decimal @map("qty_remaining") @db.Decimal(18, 4)
+  rate         Decimal @db.Decimal(18, 4)
+  isOpening    Boolean @default(false) @map("is_opening")
+
+  consumptions StockLayerConsumption[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([itemId, location, layerDate])
+  @@index([sourceLedgerId])
+  @@index([rollId])
+  @@map("stock_cost_layers")
+}
+
+/// Which layers an OUT movement consumed, how much of each, at what cost.
+/// Append-only, like the ledger it explains.
+model StockLayerConsumption {
+  id       String         @id @default(uuid()) @db.Uuid
+  layerId  String         @map("layer_id") @db.Uuid
+  layer    StockCostLayer @relation(fields: [layerId], references: [id], onDelete: Restrict)
+  ledgerId String         @map("ledger_id") @db.Uuid
+  ledger   StockLedger    @relation("LayerConsumption", fields: [ledgerId], references: [id], onDelete: Restrict)
+
+  qty   Decimal @db.Decimal(18, 4)
+  rate  Decimal @db.Decimal(18, 4)
+  value Decimal @db.Decimal(18, 2)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([layerId])
+  @@index([ledgerId])
+  @@map("stock_layer_consumptions")
+}
+
+// ===========================================================================
+//  MULTI-LINE DOCUMENTS  (session: gap-work / Odoo-Zoho comparison)
+// ===========================================================================
+//
+//  One vendor document, many items. A tote needs webbing, zipper, puller,
+//  D-rings, buckles, lining, thread, labels and cartons, usually from one
+//  vendor on one PO and one bill.
+//
+//  The headers carry only what is true of the whole document - who, when,
+//  which number, which bill. Everything per item (quantity, rate, tolerances,
+//  the requirement ceiling, receipts) stays on the line rows, which are the
+//  existing purchase_orders / vendor_quotations / grns tables. Totals are not
+//  stored on a header: they are sums of its lines, computed when read, so a
+//  header cannot disagree with its lines.
+
+/// The purchase order a vendor receives. Lines: PurchaseOrder.
+model PurchaseOrderHeader {
+  id           String    @id @default(uuid()) @db.Uuid
+  /// Vendor initials + running number - RF-012. Line 1 carries it bare.
+  poNo         String    @unique @map("po_no") @db.VarChar(40)
+  poDate       DateTime  @map("po_date") @db.Date
+  vendorId     String    @map("vendor_id") @db.Uuid
+  vendor       Vendor    @relation(fields: [vendorId], references: [id], onDelete: Restrict)
+  /// Snapshotted from the Vendor Master at creation, as on the lines.
+  address      String?   @db.Text
+  /// The buyer order the document is mostly for; each line keeps its own.
+  orderId      String?   @map("order_id") @db.Uuid
+  /// The container the document is mostly for; each line keeps its own.
+  containerNo  String?   @map("container_no") @db.VarChar(40)
+  /// When the vendor is asked to deliver, and on what terms.
+  deliveryDate DateTime? @map("delivery_date") @db.Date
+  paymentTerms String?   @map("payment_terms") @db.VarChar(150)
+  remarks      String?   @db.Text
+
+  lines PurchaseOrder[]
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  deletedById String?   @map("deleted_by_id") @db.Uuid
+
+  @@index([vendorId])
+  @@index([orderId])
+  @@index([containerNo])
+  @@index([poDate])
+  @@index([deletedAt])
+  @@map("purchase_order_headers")
+}
+
+/// One vendor's quote, covering one or more items. Lines: VendorQuotation.
+model VendorQuotationHeader {
+  id            String    @id @default(uuid()) @db.Uuid
+  quotationNo   String    @unique @map("quotation_no") @db.VarChar(40)
+  quotationDate DateTime  @map("quotation_date") @db.Date
+  vendorId      String    @map("vendor_id") @db.Uuid
+  vendor        Vendor    @relation(fields: [vendorId], references: [id], onDelete: Restrict)
+  orderId       String?   @map("order_id") @db.Uuid
+  /// The vendor's own reference on their quote.
+  vendorRefNo   String?   @map("vendor_ref_no") @db.VarChar(60)
+  /// Prices are held until this date.
+  validUntil    DateTime? @map("valid_until") @db.Date
+  remarks       String?   @db.Text
+
+  lines VendorQuotation[]
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  deletedById String?   @map("deleted_by_id") @db.Uuid
+
+  @@index([vendorId])
+  @@index([orderId])
+  @@index([quotationDate])
+  @@index([deletedAt])
+  @@map("vendor_quotation_headers")
+}
+
+/// One delivery against one vendor bill. Lines: Grn, one per PO line received.
+model GrnHeader {
+  id       String    @id @default(uuid()) @db.Uuid
+  grnNo    String    @unique @map("grn_no") @db.VarChar(40)
+  grnDate  DateTime  @map("grn_date") @db.Date
+  vendorId String    @map("vendor_id") @db.Uuid
+  vendor   Vendor    @relation(fields: [vendorId], references: [id], onDelete: Restrict)
+  /// The vendor's invoice / delivery challan number, as on every line.
+  billNo   String    @map("bill_no") @db.VarChar(60)
+  billDate DateTime? @map("bill_date") @db.Date
+  /// The vendor's tax invoice number, where it differs from the bill /
+  /// delivery challan number. Optional; receipts are tracked by it.
+  invoiceNo String?  @map("invoice_no") @db.VarChar(60)
+  location String?   @db.VarChar(80)
+  remarks  String?   @db.Text
+
+  lines Grn[]
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  deletedById String?   @map("deleted_by_id") @db.Uuid
+
+  @@index([vendorId])
+  @@index([billNo])
+  @@index([invoiceNo])
+  @@index([grnDate])
+  @@index([deletedAt])
+  @@map("grn_headers")
+}
+
+// ===========================================================================
+//  THE ASSISTANT'S DOCUMENTS
+// ===========================================================================
+
+/// A reference document uploaded for the assistant to read - a buyer tech
+/// pack, a spec sheet, an SOP, a QC manual. Its text is cut into chunks
+/// (AssistantChunk) and each chunk is searched by meaning, not by keyword.
+/// See services/assistantDocuments.service.js.
+///
+/// The original file is kept so a source under an answer can be opened.
+/// Not audited, for the same reason as the attachments: the trail would store
+/// every file a second time.
+model AssistantDocument {
+  id String @id @default(uuid()) @db.Uuid
+
+  fileName  String @map("file_name") @db.VarChar(255)
+  mimeType  String @map("mime_type") @db.VarChar(120)
+  sizeBytes Int    @map("size_bytes")
+  data      Bytes
+  /// Pages in a PDF; null for a text file.
+  pageCount Int?   @map("page_count")
+
+  /// Who may be shown this document's text, as a permission code. Null: every
+  /// holder of ASSISTANT.VIEW. A costing workbook marked COST_SHEET.VIEW is
+  /// never retrieved for - and so never sent to Claude for - anybody who could
+  /// not open a cost sheet on screen.
+  requiredPermission String? @map("required_permission") @db.VarChar(80)
+
+  chunks AssistantChunk[]
+
+  uploadedById   String? @map("uploaded_by_id") @db.Uuid
+  uploadedByName String? @map("uploaded_by_name") @db.VarChar(120)
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  deletedById String?   @map("deleted_by_id") @db.Uuid
+
+  @@index([deletedAt])
+  @@map("assistant_documents")
+}
+
+/// One overlapping piece of a document's text, and where it sits in it.
+model AssistantChunk {
+  id String @id @default(uuid()) @db.Uuid
+
+  documentId String            @map("document_id") @db.Uuid
+  document   AssistantDocument @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  /// Order within the document, from 0.
+  seq        Int
+  /// The PDF page the chunk starts on, from 1; null for a text file.
+  page       Int?
+  text       String            @db.Text
+  /// all-MiniLM-L6-v2's sentence vector for `text`: 384 float32 values,
+  /// little-endian, normalised to length 1 so a dot product is the cosine.
+  embedding  Bytes
+
+  @@unique([documentId, seq])
+  @@map("assistant_chunks")
 }

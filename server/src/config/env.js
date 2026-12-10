@@ -45,13 +45,77 @@ const schema = z.object({
   //
   //  The state code is the first two digits of the company's own GSTIN.
   COMPANY_NAME: z.string().default('Sekawati Impex'),
-  COMPANY_ADDRESS: z.string().default('Jaipur, Rajasthan, India'),
+  COMPANY_ADDRESS: z.string().default('G-90, Garment Zone, Sitapura Industrial Area, Jaipur - 302022'),
   COMPANY_GSTIN: z.string().default(''),
   COMPANY_STATE_CODE: z
     .string()
     .regex(/^\d{2}$/, 'COMPANY_STATE_CODE is the two-digit GST state code - 08 for Rajasthan')
     .default('08'),
   COMPANY_STATE_NAME: z.string().default('Rajasthan'),
+
+  // -------------------------------------------------------------------------
+  //  Notification delivery - every key optional
+  // -------------------------------------------------------------------------
+  //
+  //  In-app notifications need none of this. A channel whose keys are absent
+  //  is simply off: its rows are marked SKIPPED and nothing is attempted.
+
+  /** The public URL of the app, so an emailed link opens the right screen. */
+  APP_BASE_URL: z.string().default(''),
+
+  /** SMTP. Email also needs `npm install nodemailer` in /server. */
+  SMTP_HOST: z.string().default(''),
+  SMTP_PORT: z.coerce.number().int().positive().default(587),
+  SMTP_SECURE: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
+  SMTP_USER: z.string().default(''),
+  SMTP_PASS: z.string().default(''),
+  SMTP_FROM: z.string().default(''),
+
+  /**
+   * WhatsApp Business Cloud API (Meta). Outside a 24-hour customer window
+   * Meta only delivers pre-approved TEMPLATES; set WHATSAPP_TEMPLATE_NAME to a
+   * template taking two body parameters (title, detail) to use one.
+   */
+  WHATSAPP_TOKEN: z.string().default(''),
+  WHATSAPP_PHONE_NUMBER_ID: z.string().default(''),
+  WHATSAPP_TEMPLATE_NAME: z.string().default(''),
+  WHATSAPP_TEMPLATE_LANG: z.string().default('en'),
+
+  /** How often the outbox is swept for email / WhatsApp to send. */
+  NOTIFY_DISPATCH_SECONDS: z.coerce.number().int().min(5).max(3600).default(30),
+
+  /**
+   * The evening summary of the day's work (services/dailySummary.service.js),
+   * sent at this time, India time, to holders of REPORT.SUMMARY. In-app always;
+   * by email / WhatsApp as each person's settings say.
+   */
+  DAILY_SUMMARY_ENABLED: z.enum(['true', 'false']).default('true').transform((v) => v === 'true'),
+  DAILY_SUMMARY_TIME: z
+    .string()
+    .regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'DAILY_SUMMARY_TIME is HH:MM in 24-hour India time - 20:00')
+    .default('20:00'),
+
+  /**
+   * The "Needs attention" lines Claude writes on top of the daily summary
+   * (services/summaryBriefing.service.js). Off while the key is empty; set
+   * DAILY_SUMMARY_AI=false to switch it off without removing the key.
+   */
+  ANTHROPIC_API_KEY: z.string().default(''),
+  DAILY_SUMMARY_AI: z.enum(['true', 'false']).default('true').transform((v) => v === 'true'),
+
+  /**
+   * The assistant (services/assistant.service.js) - questions answered from the
+   * reports and the uploaded reference documents. Off while ANTHROPIC_API_KEY
+   * is empty.
+   */
+  ASSISTANT_MODEL: z.string().default('claude-sonnet-5-5'),
+  /**
+   * Where the embedding model (all-MiniLM-L6-v2, about 90 MB) is downloaded on
+   * first use. Must be writable: on App Service the app itself is mounted
+   * read-only (WEBSITE_RUN_FROM_PACKAGE), so point this under /home there.
+   * Defaults to the system temp folder.
+   */
+  ASSISTANT_MODEL_CACHE: z.string().default(''),
 });
 
 const parsed = schema.safeParse(process.env);

@@ -9,7 +9,7 @@
  */
 
 import { z } from 'zod';
-import { decimal, fraction, isoDate, listQuery, optionalText, uuid } from './common.validator.js';
+import { decimal, fraction, isoDate, listQuery, optionalDocNo, optionalText, uuid } from './common.validator.js';
 
 /**
  * An order is counted in finished pieces, and there is no half a bag. The
@@ -23,11 +23,14 @@ const pieces = (label) =>
   );
 
 export const orderListQuery = listQuery.extend({
-  status: z.enum(['PENDING', 'IN_PROGRESS', 'COMPLETED', 'ON_HOLD', 'CANCELLED']).optional(),
+  // PARTIALLY_SHIPPED and SHIPPED are Dispatch's to set, but a list may filter on them.
+  status: z.enum(['PENDING', 'IN_PROGRESS', 'COMPLETED', 'ON_HOLD', 'CANCELLED', 'PARTIALLY_SHIPPED', 'SHIPPED']).optional(),
   excessApprovalStatus: z.enum(['NOT_REQUIRED', 'PENDING', 'APPROVED', 'REJECTED']).optional(),
   buyerId: uuid.optional(),
   styleId: uuid.optional(),
   currency: z.string().trim().max(10).optional(),
+  /// Exact match, as on the planning lists - "show me this container".
+  containerNo: z.string().trim().max(40).optional(),
   orderFrom: isoDate.optional(),
   orderTo: isoDate.optional(),
   deliveryFrom: isoDate.optional(),
@@ -40,18 +43,42 @@ export const orderListQuery = listQuery.extend({
  * No `effectiveQty`: the per-style ceiling is derived from the APPROVED excess
  * in buyerOrder.service.js, the same rule that keeps it off the header.
  */
+/** A selling price per piece. Zero is a sample or a free replacement; null is "not priced yet". */
+const price = (label) => decimal(label, { min: 0 }).nullish();
+
+/** Rupees per unit of the order currency. */
+const exchangeRate = decimal('Exchange rate', { min: 0, allowZero: false }).nullish();
+
 const orderLineSchema = z.object({
   styleId: uuid,
   orderQty: pieces('Line quantity'),
   colorCode: optionalText(60),
   sizeGroup: optionalText(40),
+  unitPrice: price('Unit price'),
   remarks: optionalText(2000),
 });
+
+/**
+ * The commercial terms. Never structural - a price does not change what gets
+ * cut or bought - so they may be sent on create, on edit, and on the separate
+ * pricing call that stays open after the order's structure has closed.
+ */
+const commercialTerms = {
+  /// The buyer's own PO number - `orderNo` is ours.
+  buyerPoNo: optionalText(60),
+  buyerPoDate: isoDate.nullish(),
+  /// When the goods must leave the factory. Checked against the delivery date.
+  exFactoryDate: isoDate.nullish(),
+  /// Incoterm - FOB, CIF, EXW. Defaults from the buyer.
+  priceTerms: optionalText(150),
+  paymentTerms: optionalText(150),
+  exchangeRate,
+};
 
 const orderBody = z.object({
   /// Excel: "Order No" (Manual) - "Buyer PO num is their order no".
   /// Left blank, the server draws one from the BUYER_ORDER sequence.
-  orderNo: optionalText(40),
+  orderNo: optionalDocNo(40),
   /// Excel: "Order Date" (Auto) - defaults to today.
   orderDate: isoDate.optional(),
   /// Excel: "Item Description" (Text) - defaults to the style description.
@@ -64,6 +91,9 @@ const orderBody = z.object({
   shipTo: optionalText(1000),
   /// Excel: "Buyer Delivery Date" (Manual)
   buyerDeliveryDate: isoDate.nullish(),
+  ...commercialTerms,
+  /// The single-style form's price per piece. With `lines`, each line carries its own.
+  unitPrice: price('Unit price'),
   /**
    * C13 - THE STYLES ON THIS ORDER. One line per style, each with its own
    * quantity, colour and size group.
@@ -85,6 +115,10 @@ const orderBody = z.object({
   currency: optionalText(10),
   /// Excel: "Ship Mode" (Dropdown -> L_ShipMode) - defaults from the buyer.
   shipMode: optionalText(40),
+  /// Excel: "Container No" (Manual). FREE TEXT, deliberately not checked
+  /// against a List Master - see the note in planning.service.js. It is not in
+  /// LIST_FIELDS in buyerOrder.service.js for the same reason.
+  containerNo: optionalText(40),
   /// Excel: "Size Group" (Manual -> L_SizeGroup) - defaults from the style.
   sizeGroup: optionalText(40),
   /// Excel: "Remarks" (Manual)
@@ -95,15 +129,18 @@ const orderBody = z.object({
   excessJustification: optionalText(2000),
 });
 
+/*
+ * No justification rule here. Whether an excess needs one depends on the
+ * buyer's excess band - inside it the excess is granted on entry and there is
+ * nobody to persuade - and the band is data, so buyerOrder.service.js decides.
+ * A blanket "any excess needs a justification" here refused a 2% order the
+ * service and the form both accept.
+ */
 export const createOrderSchema = orderBody
   .refine((d) => (d.lines?.length ?? 0) > 0 || (Boolean(d.styleId) && d.orderQty != null), {
     message: 'An order needs at least one style and quantity',
     path: ['lines'],
-  })
-  .refine(
-  (d) => !d.excessPct || Number(d.excessPct) === 0 || Boolean(d.excessJustification),
-  { message: 'A justification is required when an excess is requested', path: ['excessJustification'] },
-);
+  });
 
 /** Every field optional on edit; the service decides what may actually move. */
 export const updateOrderSchema = orderBody.partial();
@@ -131,6 +168,21 @@ export const approveExcessSchema = z.object({
 
 export const rejectExcessSchema = z.object({
   reason: z.string().trim().min(3, 'A rejection needs a reason').max(2000),
+});
+
+/**
+ * Pricing an order: a price per line, and the commercial terms.
+ *
+ * Lines are named by id, because a price belongs to one particular line and
+ * an order may hold the same style twice in different colours.
+ */
+export const setPricingSchema = z.object({
+  ...commercialTerms,
+  currency: optionalText(10),
+  lines: z
+    .array(z.object({ id: uuid, unitPrice: price('Unit price') }))
+    .max(500)
+    .optional(),
 });
 
 export const setOrderStatusSchema = z.object({

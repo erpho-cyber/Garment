@@ -13,6 +13,8 @@ import { useAuth } from '../../context/AuthContext.jsx';
 import { jobWorks as jwApi } from '../../services/erp.js';
 import {
   Alert,
+  CollapsibleField,
+  EnumSelect,
   Field,
   MasterSelect,
   Modal,
@@ -22,9 +24,34 @@ import {
   TextArea,
 } from '../../components/ui.jsx';
 import { QtyStepper } from '../../components/mobile.jsx';
-import { Detail, DetailGrid, TraceChain } from '../shared/Detail.jsx';
+import { Count, Detail, DetailSection, DetailSections, DocTitle, Figure, Figures, TraceChain } from '../shared/Detail.jsx';
 import { fmtDate, fmtEnum, fmtNum } from '../../utils/format.js';
 import TableWrap from '../../components/TableWrap.jsx';
+
+/**
+ * One row per challan that went to the vendor, not per roll.
+ *
+ * Rolls issued together are separate fabric issues but left on ONE sheet
+ * under the batch number, and that number is what the vendor quotes back.
+ */
+function groupChallans(challans) {
+  const byNo = new Map();
+  for (const c of challans) {
+    const no = c.batchNo ?? c.issueNo;
+    const row = byNo.get(no) ?? {
+      challanNo: no,
+      firstId: c.id,
+      issueDate: c.issueDate,
+      uom: c.uom,
+      qty: 0,
+      issueNos: [],
+    };
+    row.qty += Number(c.fabricQtyIssued || 0);
+    row.issueNos.push(c.issueNo);
+    byNo.set(no, row);
+  }
+  return [...byNo.values()];
+}
 
 export default function JobWorkDetail() {
   const { id } = useParams();
@@ -92,7 +119,7 @@ export default function JobWorkDetail() {
     return (
       <div className="card">
         <div className="loading-row">
-          <Spinner label="Loading job..." />
+          <Spinner label="Loading job…" />
         </div>
       </div>
     );
@@ -104,7 +131,11 @@ export default function JobWorkDetail() {
   return (
     <>
       <PageHeader
-        title={`${meta.documentName} ${job.dyeIssueNo}`}
+        title={
+          <DocTitle no={job.dyeIssueNo} badge={meta.label}>
+            <StatusBadge status={job.status} />
+          </DocTitle>
+        }
         actions={
           <>
             <button type="button" className="btn" onClick={() => navigate('/job-works')}>
@@ -157,17 +188,10 @@ export default function JobWorkDetail() {
         </Alert>
       )}
 
-      {/* The process, said plainly. The four share a table; they must not share
-          a label. */}
-      <Alert kind="info">
-        <strong>{meta.label}</strong> job at a {meta.vendorLabel.toLowerCase()}. Loss is measured as{' '}
-        {meta.lossLabel.toLowerCase()}, with {job.standardShrinkagePctDisplay}% allowed.
-      </Alert>
-
       {job.shrinkageBreached && (
         <Alert kind="warning">
           <strong>{meta.lossLabel} over the allowance.</strong> {job.shrinkagePctDisplay}% against a
-          permitted {job.standardShrinkagePctDisplay}%. The roll was held for scrutiny.
+          permitted {job.standardShrinkagePctDisplay}%.
         </Alert>
       )}
 
@@ -200,21 +224,59 @@ export default function JobWorkDetail() {
         ].filter(Boolean)}
       />
 
+      <Figures>
+        <Figure label="PO qty" value={fmtNum(job.qty)} unit={job.uom} />
+        <Figure label="Sent" value={fmtNum(job.issuedQty)} unit={job.uom} />
+        <Figure label="To send" value={fmtNum(job.toSendQty)} unit={job.uom} />
+        <Figure label="Received" value={job.receivedQty != null ? fmtNum(job.receivedQty) : null} unit={job.uom} />
+        <Figure
+          label={meta.lossLabel}
+          value={job.shrinkagePctDisplay != null ? `${job.shrinkagePctDisplay}%` : null}
+          tone={job.shrinkageBreached ? 'bad' : undefined}
+        />
+        <Figure label="Rate" value={fmtNum(job.rate, { decimals: 4 })} />
+      </Figures>
+
+      <DetailSections>
+        <DetailSection title="Job">
+          <Detail label="Date" value={fmtDate(job.issueDate)} />
+          {job.deliveryDate && <Detail label="Delivery date" value={fmtDate(job.deliveryDate)} />}
+          <Detail label="Process" value={meta.label} />
+          <Detail label={meta.vendorLabel} value={job.vendor?.vendorName} />
+          <Detail label="Order No" value={job.order?.orderNo} mono />
+          <Detail label="Style No" value={job.style?.styleNo} mono />
+          <Detail label="Address" value={job.address} className="span-2" />
+          <Detail label="Pin code" value={job.pinCode} />
+          {job.remark && <Detail label="Remark" value={job.remark} className="span-2" />}
+        </DetailSection>
+        <DetailSection title="Fabric">
+          {/* C16: one roll is named here as it always was. Several are a
+              table of their own below - a header field cannot carry three
+              rolls with three balances. */}
+          {job.multiRoll ? (
+            <Detail label="Rolls" value={job.rollCount} />
+          ) : (
+            <Detail label="Roll No" value={job.roll?.rollNo} mono />
+          )}
+          <Detail label="Fabric stage" value={fmtEnum(job.fabricStage)} />
+          <Detail label="Color" value={job.colourCode} />
+          <Detail label="Content" value={job.content} />
+          <Detail label="Count" value={job.count} />
+          <Detail label="Construction" value={job.construction} />
+          <Detail label="Width" value={job.width ? fmtNum(job.width) : null} />
+          <Detail label="GSM" value={job.gsm} />
+        </DetailSection>
+      </DetailSections>
+
       {/* --- Challans: one PO may go out in parts ---------------------- */}
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="card-header">
-          <span>Challans against this PO</span>
-          <span className="faint" style={{ fontWeight: 400, fontSize: 12 }}>
-            PO {fmtNum(job.qty)} · sent {fmtNum(job.issuedQty)} · still to send {fmtNum(job.toSendQty)}{' '}
-            {job.uom}
+          <span>
+            Challans <Count n={(job.challans ?? []).length || null} />
           </span>
         </div>
         {(job.challans ?? []).length === 0 ? (
-          <div className="card-body muted">
-            No fabric has gone out yet. Once this PO is approved, issue fabric for{' '}
-            {meta.label.toLowerCase()} from Fabric Issue — each issue is a challan, and several
-            challans can be sent against one PO.
-          </div>
+          <div className="card-body muted">No fabric sent yet.</div>
         ) : (
           <TableWrap>
             <table className="data">
@@ -222,16 +284,21 @@ export default function JobWorkDetail() {
                 <tr>
                   <th>Challan No</th>
                   <th>Date</th>
+                  <th>Rolls</th>
                   <th className="num">Qty</th>
                   <th>UOM</th>
                 </tr>
               </thead>
               <tbody>
-                {job.challans.map((c) => (
-                  <tr className="clickable" key={c.id} onClick={() => navigate(`/fabric-issues/${c.id}`)}>
-                    <td className="code">{c.issueNo}</td>
+                {groupChallans(job.challans).map((c) => (
+                  <tr className="clickable" key={c.challanNo} onClick={() => navigate(`/fabric-issues/${c.firstId}`)}>
+                    <td className="code">
+                      {c.challanNo}
+                      {c.issueNos.length > 1 && <div className="faint">{c.issueNos.join(', ')}</div>}
+                    </td>
                     <td className="nowrap">{fmtDate(c.issueDate)}</td>
-                    <td className="num">{fmtNum(c.fabricQtyIssued)}</td>
+                    <td className="num">{c.issueNos.length}</td>
+                    <td className="num">{fmtNum(c.qty)}</td>
                     <td>{c.uom}</td>
                   </tr>
                 ))}
@@ -241,39 +308,67 @@ export default function JobWorkDetail() {
         )}
       </div>
 
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div className="card-header">Job work issue</div>
-        <div className="card-body">
-          <DetailGrid>
-            <Detail label="Job No" value={job.dyeIssueNo} mono />
-            <Detail label="Date" value={fmtDate(job.issueDate)} />
-            <Detail label="Process" value={meta.label} />
-            <Detail label="Fabric stage" value={fmtEnum(job.fabricStage)} />
-            <Detail label={meta.vendorLabel} value={job.vendor?.vendorName} />
-            <Detail label="Address" value={job.address} className="span-2" />
-            <Detail label="Pin code" value={job.pinCode} />
-            <Detail label="Roll No" value={job.roll?.rollNo} mono />
-            <Detail label="Colour" value={job.colourCode} />
-            <Detail label="Content" value={job.content} />
-            <Detail label="Count" value={job.count} />
-            <Detail label="Construction" value={job.construction} />
-            <Detail label="Width" value={job.width ? fmtNum(job.width) : null} />
-            <Detail label="GSM" value={job.gsm} />
-            <Detail label="UOM" value={job.uom} />
-            <Detail label="Rate" value={fmtNum(job.rate, { decimals: 4 })} />
-            <Detail label="Order No" value={job.order?.orderNo} mono />
-            <Detail label="Style No" value={job.style?.styleNo} mono />
-            {job.remark && <Detail label="Remark" value={job.remark} className="span-2" />}
-          </DetailGrid>
+      {/*
+        C16 - THE ROLLS, each with its own balance.
+
+        Shown whenever the job carries lines, including a single-roll job:
+        "how much of this roll is still to go out, and how much is still at the
+        vendor" is the question the store asks, and on a one-roll job it was
+        only answerable by reading the header's three totals together.
+
+        Every figure comes from the server. `toSendQty` in particular is the
+        number fabricIssue.assertJobWorkAuthorised() enforces, so what is shown
+        here and what the next challan is allowed to draw are the same
+        arithmetic rather than two that can drift.
+      */}
+      {(job.rolls?.length ?? 0) > 0 && (
+        <div className="card" style={{ marginBottom: 16 }}>
+          <div className="card-header">
+            <span>Rolls on this job</span>
+            <span className="faint" style={{ fontWeight: 400, fontSize: 12 }}>
+              {job.rollCount} roll(s), {fmtNum(job.qty)} {job.uom} authorised
+            </span>
+          </div>
+          <TableWrap>
+            <table className="data">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Roll</th>
+                  <th className="num">Authorised</th>
+                  <th className="num">Sent out</th>
+                  <th className="num">Still to send</th>
+                  <th className="num">At vendor</th>
+                  <th className="num">Returned</th>
+                </tr>
+              </thead>
+              <tbody>
+                {job.rolls.map((r) => (
+                  <tr key={r.id}>
+                    <td>{r.lineNo}</td>
+                    <td className="code">{r.rollNo ?? '-'}</td>
+                    <td className="num">{fmtNum(r.qty)}</td>
+                    <td className="num">{fmtNum(r.issuedQty)}</td>
+                    <td className="num">{fmtNum(r.toSendQty)}</td>
+                    <td className="num">{fmtNum(r.pendingQty)}</td>
+                    <td className="num">
+                      {fmtNum(r.receivedQty)}
+                      {r.fullyReturned && <span className="faint">, back</span>}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </TableWrap>
         </div>
-      </div>
+      )}
 
       {/* --- Returns ------------------------------------------------------ */}
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="card-header">
           <span>Returns</span>
           <span className="faint" style={{ fontWeight: 400, fontSize: 12 }}>
-            {receipts.length} receipt(s) — each writes a stock ledger IN for what actually arrived
+            {receipts.length} receipt(s)
           </span>
         </div>
         {receipts.length === 0 ? (
@@ -416,9 +511,6 @@ export default function JobWorkDetail() {
             </>
           }
         >
-          <p className="hint">
-            The fabric stays in the store. Nothing is issued against a rejected order.
-          </p>
           <Field label="Reason" required>
             <TextArea
               rows={3}
@@ -452,8 +544,25 @@ export default function JobWorkDetail() {
  * screen before the button is pressed rather than after.
  */
 function ReceiveDialog({ job, onCancel, onDone }) {
+  /*
+   * C16 - WHICH ROLL IS COMING BACK.
+   *
+   * Only the lines that still have cloth at the vendor can be returned
+   * against. A single-roll job preselects the one answer and never shows the
+   * picker; a multi-roll job must be told, because shrinkage is measured
+   * against what went out ON THAT ROLL and guessing would post the return
+   * against the wrong balance. The server refuses an unstated roll for the
+   * same reason - this is the screen agreeing with it, not substituting for it.
+   */
+  const returnable = (job.rolls ?? []).filter((r) => Number(r.pendingQty) > 0);
+  const [rollLineId, setRollLineId] = useState(
+    returnable.length === 1 ? returnable[0].rollId : '',
+  );
+  const line = (job.rolls ?? []).find((r) => r.rollId === rollLineId) ?? null;
+
   const [qtyReceived, setQtyReceived] = useState('');
   const [location, setLocation] = useState('MAIN STORE');
+  const [shade, setShade] = useState('');
   const [remarks, setRemarks] = useState('');
   const [preview, setPreview] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -481,12 +590,14 @@ function ReceiveDialog({ job, onCancel, onDone }) {
     setError('');
     try {
       const result = await jwApi.receive(job.id, {
+        ...(rollLineId ? { rollId: rollLineId } : {}),
         qtyReceived: String(qtyReceived),
         location: location || undefined,
+        shade: shade || undefined,
         remarks: remarks || undefined,
       });
       onDone(
-        `${result.receipt.receiptNo} booked — ${fmtNum(qtyReceived)} ${job.uom} back` +
+        `${result.receipt.receiptNo} booked: ${fmtNum(qtyReceived)} ${job.uom} back` +
           (result.receipt.variationFlag
             ? `, ${job.meta.lossLabel.toLowerCase()} over the allowance. The roll is held for scrutiny.`
             : '.'),
@@ -510,9 +621,14 @@ function ReceiveDialog({ job, onCancel, onDone }) {
             type="button"
             className="btn btn-primary"
             onClick={go}
-            disabled={busy || !(Number(qtyReceived) > 0) || preview?.exceedsIssued}
+            disabled={
+              busy ||
+              !(Number(qtyReceived) > 0) ||
+              preview?.exceedsIssued ||
+              (returnable.length > 1 && !rollLineId)
+            }
           >
-            {busy ? 'Booking...' : 'Book the return'}
+            {busy ? 'Booking…' : 'Book the return'}
           </button>
         </>
       }
@@ -520,9 +636,38 @@ function ReceiveDialog({ job, onCancel, onDone }) {
       <div className="modal-body">
         <Alert kind="error">{error}</Alert>
 
+        {returnable.length > 1 && (
+          <Field label="Roll coming back" required>
+            <EnumSelect
+              placeholder="Which roll has arrived?"
+              value={rollLineId}
+              onChange={(e) => {
+                setRollLineId(e.target.value);
+                // The quantity belonged to the previous roll's balance.
+                setQtyReceived('');
+              }}
+              options={returnable.map((r) => ({
+                value: r.rollId,
+                label: `${r.rollNo}: ${fmtNum(r.pendingQty)} ${job.uom} at ${job.vendor?.vendorName ?? 'the vendor'}`
+                  + `${job.order?.orderNo ? `, Order ${job.order.orderNo}` : ''}`,
+              }))}
+            />
+          </Field>
+        )}
+
         <p style={{ marginTop: 0 }}>
-          {fmtNum(job.issuedQty)} {job.uom} went out on {job.dyeIssueNo};{' '}
-          {fmtNum(job.receivedQty)} has already come back. Enter what arrived now.
+          {line ? (
+            <>
+              {fmtNum(line.issuedQty)} {job.uom} of roll {line.rollNo} went out on{' '}
+              {job.dyeIssueNo}; {fmtNum(line.receivedQty)} has already come back. Enter what
+              arrived now.
+            </>
+          ) : (
+            <>
+              {fmtNum(job.issuedQty)} {job.uom} went out on {job.dyeIssueNo};{' '}
+              {fmtNum(job.receivedQty)} has already come back. Choose the roll that has arrived.
+            </>
+          )}
         </p>
 
         <QtyStepper
@@ -530,7 +675,7 @@ function ReceiveDialog({ job, onCancel, onDone }) {
           onChange={setQtyReceived}
           uom={job.uom}
           label="Qty received"
-          available={job.pendingQty}
+          available={line ? line.pendingQty : job.pendingQty}
           max={job.pendingQty}
         />
 
@@ -542,6 +687,12 @@ function ReceiveDialog({ job, onCancel, onDone }) {
             onChange={(e) => setLocation(e.target.value)}
           />
         </Field>
+
+        <div className="form-grid">
+          <Field label="Shade">
+            <MasterSelect listCode="ColorCode" aria-label="Shade" value={shade} currentValue={shade} onChange={(e) => setShade(e.target.value)} />
+          </Field>
+        </div>
 
         {preview && (
           <Alert kind={preview.variationFlag ? 'warning' : 'success'}>
@@ -565,9 +716,11 @@ function ReceiveDialog({ job, onCancel, onDone }) {
           </Alert>
         )}
 
-        <Field label="Remarks">
-          <TextArea rows={2} value={remarks} onChange={(e) => setRemarks(e.target.value)} />
-        </Field>
+        <CollapsibleField>
+          <Field label="Remarks">
+            <TextArea rows={2} value={remarks} onChange={(e) => setRemarks(e.target.value)} />
+          </Field>
+        </CollapsibleField>
       </div>
     </Modal>
   );

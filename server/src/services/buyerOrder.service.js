@@ -26,24 +26,29 @@ import prisma from '../config/prisma.js';
 import { ApiError } from '../utils/ApiError.js';
 import { OPTIONS_LIMIT, searchFilter } from '../utils/http.js';
 import { assertValueInList } from './masterList.service.js';
-import { nextNumber } from './documentNumber.service.js';
+import { advancePast, nextFreeNumber } from './documentNumber.service.js';
 import * as engine from './approvalEngine.js';
+import * as excessRules from './excess.service.js';
 // C9 - the one requirement multiplication, shared with Planning, the PO ceiling
 // and the Cutting Challan.
 import { computeRequirement } from '../domain/requirement.js';
 import { assertNotSelfApproval } from '../domain/makerChecker.js';
+import { marginsForOrder } from './costSheet.service.js';
 
 export const SORTABLE = [
   'orderNo',
   'orderDate',
   'buyerDeliveryDate',
+  'exFactoryDate',
+  'containerNo',
+  'orderValue',
   'orderQty',
   'status',
   'excessApprovalStatus',
   'createdAt',
 ];
 
-const SEARCH = ['orderNo', 'itemDescription', 'colorCode', 'remarks'];
+const SEARCH = ['orderNo', 'buyerPoNo', 'itemDescription', 'colorCode', 'containerNo', 'remarks'];
 
 const D = (v) => new Prisma.Decimal(v);
 const ZERO = D(0);
@@ -111,6 +116,95 @@ export function calculateEffectiveQty(orderQty, excessApprovedPct) {
   return D(orderQty).mul(D(1).plus(D(excessApprovedPct ?? 0)));
 }
 
+// ===========================================================================
+//  PRICE - the single place an order's value is derived
+// ===========================================================================
+
+const blank = (v) => v === undefined || v === null || v === '';
+
+/**
+ * A line's value: the ORDERED pieces x the unit price.
+ *
+ * Never the effective quantity. The excess is our cutting allowance, not
+ * something the buyer is invoiced for, so the order book is valued at what
+ * the buyer asked for. Null while the line is unpriced.
+ */
+export function calculateLineValue(orderQty, unitPrice) {
+  if (blank(unitPrice)) return null;
+  return D(orderQty).mul(D(unitPrice)).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+}
+
+/**
+ * The order's value, in its own currency and in rupees.
+ *
+ * ALL OR NOTHING. If any line is unpriced the total is null rather than the
+ * sum of the priced ones: a partial figure would sit on the order book looking
+ * exactly like the whole. An INR order is its own rupee value; a foreign one
+ * needs a booked exchange rate, and nothing guesses one.
+ */
+export function calculateOrderValue(lines, { currency, exchangeRate } = {}) {
+  if (!lines.length || lines.some((l) => blank(l.lineValue))) {
+    return { orderValue: null, orderValueInr: null };
+  }
+  const orderValue = lines
+    .reduce((a, l) => a.plus(D(l.lineValue)), ZERO)
+    .toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+  const isInr = String(currency ?? '').trim().toUpperCase() === 'INR';
+  const rate = isInr ? D(1) : blank(exchangeRate) ? null : D(exchangeRate);
+  return {
+    orderValue,
+    orderValueInr: rate ? orderValue.mul(rate).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP) : null,
+  };
+}
+
+/**
+ * An ex-factory date after the buyer's delivery date is a date nobody can
+ * meet - the goods would leave the factory after they were due to arrive.
+ */
+export function assertDatesInOrder(exFactoryDate, buyerDeliveryDate) {
+  if (blank(exFactoryDate) || blank(buyerDeliveryDate)) return;
+  if (new Date(exFactoryDate) > new Date(buyerDeliveryDate)) {
+    throw ApiError.badRequest(
+      'The ex-factory date is after the buyer delivery date. Goods have to leave the factory ' +
+        'before they are due at the buyer.',
+      { field: 'exFactoryDate' },
+    );
+  }
+}
+
+/**
+ * Re-derives every line value and the order totals from what is stored.
+ *
+ * Called after any write that can move a price, a quantity, the currency or
+ * the rate, so the stored totals are always a function of the stored inputs.
+ */
+async function refreshOrderValue(orderId, actorId, client = prisma) {
+  const order = await client.buyerOrder.findUnique({
+    where: { id: orderId },
+    select: { currency: true, exchangeRate: true },
+  });
+  const lines = await client.buyerOrderLine.findMany({
+    where: { orderId, deletedAt: null },
+    select: { id: true, orderQty: true, unitPrice: true, lineValue: true },
+  });
+  for (const l of lines) {
+    const lineValue = calculateLineValue(l.orderQty, l.unitPrice);
+    const same =
+      (lineValue === null && l.lineValue === null) ||
+      (lineValue !== null && l.lineValue !== null && D(l.lineValue).equals(lineValue));
+    if (!same) {
+      await client.buyerOrderLine.update({
+        where: { id: l.id },
+        data: { lineValue, updatedById: actorId ?? null },
+      });
+    }
+    l.lineValue = lineValue;
+  }
+  const totals = calculateOrderValue(lines, order);
+  await client.buyerOrder.update({ where: { id: orderId }, data: totals });
+  return totals;
+}
+
 /**
  * THE TOLERANCE: an excess this small is policy, not a decision.
  *
@@ -124,20 +218,52 @@ export function calculateEffectiveQty(orderQty, excessApprovedPct) {
  *  had only one possible answer, and the orders that genuinely needed reading
  *  sat among them.
  *
- *  Up to and including 2% is now granted on entry. Above it, nothing changes:
- *  the excess is PENDING, the ceiling does not move, and the Director decides.
+ *  Up to and including the band is granted on entry. Above it, nothing
+ *  changes: the excess is PENDING, the ceiling does not move, and the Director
+ *  decides. Past the rule's hard ceiling it is refused outright - no signature
+ *  can allow it, so the merchandiser is told now rather than after a wait.
  *
- *  INCLUSIVE of 2.00% - "up to 2% is allowed" is how the office says it, and a
- *  band that refused exactly 2.00% would be the one number people test first.
+ *  INCLUSIVE of the band - "up to 2% is allowed" is how the office says it, and
+ *  a band that refused exactly 2.00% would be the one number people test first.
+ *
+ *  THE BAND IS THE BUYER_ORDER EXCESS RULE, not a constant. It was hard-coded
+ *  at 2% here while the Excess Rules screen showed a BUYER_ORDER rule that
+ *  nothing read - so editing it, or giving one buyer a wider band, changed
+ *  nothing. It now resolves like every other excess threshold: an ORDER rule,
+ *  then a BUYER rule, then the BUYER_ORDER document rule, then GLOBAL.
  * ---------------------------------------------------------------------------
  */
-export const AUTO_APPROVED_EXCESS_PCT = D('0.02');
 
 /** How the automatic grant signs itself in the trail. */
 const AUTO_APPROVAL_BY = 'Automatic (within tolerance)';
 
 /** For messages: "2.00". */
-const TOLERANCE_TEXT = AUTO_APPROVED_EXCESS_PCT.mul(100).toFixed(2);
+const pctText = (fraction) => D(fraction).mul(100).toFixed(2);
+
+/**
+ * The excess policy for an order: the band granted on entry, the hard ceiling
+ * and whether anything between the two needs the Director.
+ *
+ * @param {{orderId?: string, buyerId?: string}} scope
+ */
+export async function excessPolicy({ orderId, buyerId } = {}) {
+  const { rule, resolution } = await excessRules.resolveRule({
+    documentType: 'BUYER_ORDER',
+    orderId,
+    buyerId,
+  });
+  return {
+    autoApprovedPct: D(rule.excessPct),
+    hardCeilingPct: rule.hardCeilingPct === null ? null : D(rule.hardCeilingPct),
+    requiresApproval: rule.requiresApproval,
+    resolution,
+  };
+}
+
+/** Whether an excess this size goes to the Director - and so needs a case made. */
+function needsDecision(excessPct, policy) {
+  return policy.requiresApproval && excessPct.greaterThan(policy.autoApprovedPct);
+}
 
 /**
  * What happens to an excess the moment it is entered or changed.
@@ -146,17 +272,40 @@ const TOLERANCE_TEXT = AUTO_APPROVED_EXCESS_PCT.mul(100).toFixed(2);
  * ask this rather than testing `greaterThan(0)` three times - which is how
  * the three paths came to disagree the first time.
  *
- * @returns {{status: string, approvedPct: object, automatic: boolean}}
+ * @returns {{status: string, approvedPct: object, automatic: boolean, note?: string}}
  */
-function excessOnEntry(excessPct) {
+function excessOnEntry(excessPct, policy) {
   if (!excessPct.greaterThan(0)) {
     return { status: 'NOT_REQUIRED', approvedPct: ZERO, automatic: false };
   }
-  if (excessPct.lessThanOrEqualTo(AUTO_APPROVED_EXCESS_PCT)) {
+  if (policy.hardCeilingPct !== null && excessPct.greaterThan(policy.hardCeilingPct)) {
+    throw ApiError.badRequest(
+      `An excess of ${pctText(excessPct)}% is past the ${pctText(policy.hardCeilingPct)}% ceiling ` +
+        'the excess rules allow on an order. No approval can permit it - reduce the excess, or ' +
+        'have the rule changed on the Excess Rules screen.',
+      { field: 'excessPct', ceilingPct: policy.hardCeilingPct.toFixed(6) },
+    );
+  }
+  if (!needsDecision(excessPct, policy)) {
     // Granted in full - the ceiling moves now, with no signature.
-    return { status: 'APPROVED', approvedPct: excessPct, automatic: true };
+    return {
+      status: 'APPROVED',
+      approvedPct: excessPct,
+      automatic: true,
+      note: policy.requiresApproval
+        ? `is within the ${pctText(policy.autoApprovedPct)}% tolerance`
+        : 'is under the ceiling, and the excess rule for this order needs no approval',
+    };
   }
   return { status: 'PENDING', approvedPct: ZERO, automatic: false };
+}
+
+function justificationRequired(policy) {
+  return ApiError.badRequest(
+    `An excess above ${pctText(policy.autoApprovedPct)}% needs a justification - it goes to the ` +
+      'Director for approval.',
+    { field: 'excessJustification' },
+  );
 }
 
 /**
@@ -244,6 +393,16 @@ const LIST_FIELDS = [
   ['sizeGroup', 'SizeGroup'],
 ];
 
+/*
+ * CONTAINER NO IS NOT IN THAT LIST, AND MUST NOT BE.
+ *
+ * It is free text here exactly as it is on Planning and everything downstream
+ * of it - a container number belongs to ONE shipment and is never used again,
+ * so a master list of them could only grow into thousands of dead entries
+ * with the one needed today missing. The full reasoning is in
+ * planning.service.js, where the list check was removed.
+ */
+
 async function validateDropdowns(data) {
   for (const [field, listCode] of LIST_FIELDS) {
     if (data[field] === undefined) continue;
@@ -299,6 +458,7 @@ async function resolveLines(input, buyer) {
         orderQty: input.orderQty,
         colorCode: input.colorCode ?? null,
         sizeGroup: input.sizeGroup ?? null,
+        unitPrice: input.unitPrice ?? null,
       }];
 
   const resolved = [];
@@ -365,14 +525,21 @@ async function resolveLines(input, buyer) {
     const identity = `${style.id}|${colorCode ?? ''}|${sizeGroup ?? ''}`;
     if (seen.has(identity)) {
       throw ApiError.badRequest(
-        `Style ${style.styleNo} appears twice on this order in the same colour and size. ` +
+        `Style ${style.styleNo} appears twice on this order in the same color and size. ` +
           'Combine them into one line with the total quantity.',
         { field },
       );
     }
     seen.add(identity);
 
-    resolved.push({ lineNo: i + 1, style, colorCode, sizeGroup, orderQty: qty });
+    const unitPrice = blank(line.unitPrice) ? null : D(line.unitPrice);
+    if (unitPrice && unitPrice.isNegative()) {
+      throw ApiError.badRequest(`Line ${i + 1} (${style.styleNo}) has a negative price.`, {
+        field: `lines.${i}.unitPrice`,
+      });
+    }
+
+    resolved.push({ lineNo: i + 1, style, colorCode, sizeGroup, orderQty: qty, unitPrice });
   }
 
   return resolved;
@@ -407,6 +574,8 @@ const lineRows = (lines, approvedPct, actorId) =>
     // The per-style ceiling. Always from the APPROVED excess, never the
     // requested one, so an excess awaiting a decision buys nothing.
     effectiveQty: calculateEffectiveQty(l.orderQty, approvedPct),
+    unitPrice: l.unitPrice ?? null,
+    lineValue: calculateLineValue(l.orderQty, l.unitPrice),
     createdById: actorId,
     updatedById: actorId,
   }));
@@ -460,8 +629,12 @@ function project(order) {
       /** The per-style ceiling every requirement is computed against. */
       effectiveQty: D(l.effectiveQty).toFixed(4),
       excessQty: D(l.effectiveQty).minus(D(l.orderQty)).toFixed(4),
+      unitPrice: l.unitPrice == null ? null : D(l.unitPrice).toFixed(4),
+      lineValue: l.lineValue == null ? null : D(l.lineValue).toFixed(2),
       remarks: l.remarks ?? null,
     })),
+    /** True while any line still has no price - the order value is then null. */
+    pricePending: (order.lines ?? []).some((l) => l.unitPrice == null),
     styleCount: (order.lines ?? []).length,
   };
 }
@@ -474,7 +647,7 @@ export async function list(query) {
   const {
     page, pageSize, skip, take, orderBy, search, includeDeleted,
     status, buyerId, styleId, excessApprovalStatus, deliveryFrom, deliveryTo,
-    orderFrom, orderTo, currency,
+    orderFrom, orderTo, currency, containerNo,
   } = query;
 
   const where = {
@@ -483,6 +656,7 @@ export async function list(query) {
     ...(buyerId ? { buyerId } : {}),
     ...(styleId ? { styleId } : {}),
     ...(currency ? { currency } : {}),
+    ...(containerNo ? { containerNo } : {}),
     ...(excessApprovalStatus ? { excessApprovalStatus } : {}),
     ...(orderFrom || orderTo
       ? {
@@ -585,7 +759,10 @@ export async function getById(id) {
      */
     requirement: requirementByLine[0]?.requirement
       ?? calculateRequirement(order.style, order.orderQty, order.effectiveQty),
+    materials: bomMaterials(requirementByLine),
     procurement,
+    /** Each line's margin at its agreed price, against the style's approved cost sheet. */
+    costing: await marginsForOrder(order),
     usage,
     editable: editability(order, usage),
     approvals,
@@ -594,6 +771,48 @@ export async function getById(id) {
 }
 
 /** What has been bought and received against this order so far. */
+/**
+ * What the order needs bought, one row per material, for a PO raised as per
+ * style to fill itself from. A material two styles on the order share is one
+ * row with their requirements added, since the PO ceiling bounds it per order.
+ * `qty` is the requirement for the effective quantity, wastage included.
+ */
+function bomMaterials(requirementByLine) {
+  const byKey = new Map();
+  for (const r of requirementByLine) {
+    for (const l of r.requirement?.lines ?? []) {
+      // The Item Master's seven identity columns: two fabrics differing only in
+      // GSM or count are two items, and two PO lines.
+      const key = [l.itemCategory, l.subCategory, l.accessoriesItem, l.colorCode, l.gsm, l.count, l.uom]
+        .map((v) => v ?? '')
+        .join('|');
+      const row = byKey.get(key);
+      if (row) {
+        row.qty = row.qty.plus(D(l.withExcess));
+        if (!row.styleNos.includes(r.styleNo)) row.styleNos.push(r.styleNo);
+        continue;
+      }
+      byKey.set(key, {
+        itemCategory: l.itemCategory,
+        subCategory: l.subCategory ?? null,
+        accessoriesItem: l.accessoriesItem ?? null,
+        description: l.description ?? null,
+        colorCode: l.colorCode ?? null,
+        gsm: l.gsm ?? null,
+        // Part of the item's identity: without it the PO line cannot find its
+        // Item Master item.
+        count: l.count ?? null,
+        content: l.content ?? null,
+        uom: l.uom,
+        hsnCode: l.hsnCode ?? null,
+        styleNos: [r.styleNo],
+        qty: D(l.withExcess),
+      });
+    }
+  }
+  return [...byKey.values()].map((m) => ({ ...m, qty: m.qty.toFixed(4) }));
+}
+
 async function procurementSummary(orderId) {
   const pos = await prisma.purchaseOrder.findMany({
     where: { orderId, deletedAt: null },
@@ -658,6 +877,12 @@ function editability(order, usage) {
  * taken before the buyer's paperwork arrived - one is drawn from the
  * BUYER_ORDER sequence.
  */
+/** Whether an order - live or deleted, the number is unique either way - holds it. */
+async function orderNoTaken(orderNo, exceptId = null) {
+  const row = await prisma.buyerOrder.findUnique({ where: { orderNo }, select: { id: true } });
+  return Boolean(row) && row.id !== exceptId;
+}
+
 export async function create(input, actorId) {
   await validateDropdowns(input);
 
@@ -667,26 +892,39 @@ export async function create(input, actorId) {
   const { buyer, style } = await resolveBuyerAndStyle(input.buyerId, leadStyleId);
   const lines = await resolveLines(input, buyer);
 
-  const orderNo = input.orderNo?.trim() || (await nextNumber('BUYER_ORDER'));
-  const clash = await prisma.buyerOrder.findUnique({ where: { orderNo }, select: { id: true } });
-  if (clash) throw ApiError.conflict('This order number already exists', { field: 'orderNo' });
+  // A typed number that is already taken is refused; a drawn one never is -
+  // the draw skips any number somebody typed ahead of the counter. And a typed
+  // number in the sequence's own format moves the counter past it, so nobody
+  // else is offered it.
+  const typedNo = input.orderNo?.trim() || null;
+  const orderNo = typedNo || (await nextFreeNumber('BUYER_ORDER', orderNoTaken));
+  if (typedNo && (await orderNoTaken(typedNo))) {
+    throw ApiError.conflict('This order number already exists', { field: 'orderNo' });
+  }
+  if (typedNo) await advancePast('BUYER_ORDER', typedNo);
 
   const excessPct = D(input.excessPct ?? 0);
-  const excess = excessOnEntry(excessPct);
+  const policy = await excessPolicy({ buyerId: buyer.id });
+  const excess = excessOnEntry(excessPct, policy);
 
   // Only an excess that needs a DECISION needs a case made for it. Inside the
   // tolerance there is nobody to persuade.
   if (excess.status === 'PENDING' && !input.excessJustification) {
-    throw ApiError.badRequest(
-      `An excess above ${TOLERANCE_TEXT}% needs a justification - it goes to the Director for approval.`,
-      { field: 'excessJustification' },
-    );
+    throw justificationRequired(policy);
   }
 
   // C13 - both header figures are derived from the lines. Within the tolerance
   // the excess is granted here, so the ceiling already reflects it; above it,
   // the approved excess is zero and effectiveQty is the plain sum.
   const header = headerFromLines(lines, excess.approvedPct);
+
+  assertDatesInOrder(input.exFactoryDate, input.buyerDeliveryDate);
+  const currency = input.currency ?? buyer.currency ?? null;
+  const exchangeRate = blank(input.exchangeRate) ? null : D(input.exchangeRate);
+  const totals = calculateOrderValue(
+    lines.map((l) => ({ lineValue: calculateLineValue(l.orderQty, l.unitPrice) })),
+    { currency, exchangeRate },
+  );
 
   const order = await prisma.buyerOrder.create({
     data: {
@@ -704,8 +942,22 @@ export async function create(input, actorId) {
       colorCode: header.colorCode,
       sizeGroup: header.sizeGroup,
       // Currency and ship mode default from the buyer when not overridden.
-      currency: input.currency ?? buyer.currency ?? null,
+      currency,
       shipMode: input.shipMode ?? buyer.shipMode ?? null,
+      // The container the goods go out in. Nothing defaults it - unlike
+      // currency and ship mode, a container is booked per shipment, so the
+      // buyer master has nothing to supply.
+      containerNo: input.containerNo ?? null,
+      // Commercial terms. Price and payment terms default from the buyer's
+      // standing terms, the same way currency and ship mode do.
+      buyerPoNo: input.buyerPoNo ?? null,
+      buyerPoDate: input.buyerPoDate ? new Date(input.buyerPoDate) : null,
+      exFactoryDate: input.exFactoryDate ? new Date(input.exFactoryDate) : null,
+      priceTerms: input.priceTerms ?? buyer.priceTerms ?? null,
+      paymentTerms: input.paymentTerms ?? buyer.paymentTerms ?? null,
+      exchangeRate,
+      orderValue: totals.orderValue,
+      orderValueInr: totals.orderValueInr,
       status: 'PENDING',
       remarks: input.remarks ?? null,
       excessPct,
@@ -735,9 +987,7 @@ export async function create(input, actorId) {
       toStatus: 'APPROVED',
       actorId,
       actorName: AUTO_APPROVAL_BY,
-      remarks:
-        `Excess of ${excessPct.mul(100).toFixed(2)}% is within the ${TOLERANCE_TEXT}% ` +
-        'tolerance and was approved automatically.',
+      remarks: `Excess of ${pctText(excessPct)}% ${excess.note} and was approved automatically.`,
     });
   }
 
@@ -763,6 +1013,47 @@ export async function update(id, input, actorId) {
   }
 
   const usage = await downstreamUsage(id);
+
+  /*
+   * THE LINES, REPLACED AS A SET - the colourway grid's edit path.
+   *
+   * An order entered as a grid (one style, a row per colour, a column per
+   * size) comes back as several lines, and editing the grid means the set of
+   * lines changes shape: a colour dropped, a size added. That is only safe
+   * while nothing has been planned, bought or cut against any of them - the
+   * same point at which every other structural field closes - so it is
+   * refused outright once a downstream document exists.
+   *
+   * The header is re-derived from the new set exactly as create() derives it,
+   * by folding the lines' sum and lead line into `input` before the ordinary
+   * update runs, so there is still one path that decides the excess.
+   */
+  let replacementLines = null;
+  if (Array.isArray(input.lines) && input.lines.length) {
+    if (usage.total > 0) {
+      throw ApiError.conflict(
+        `This order already has ${usage.total} downstream document(s). Its lines can no longer ` +
+          'be changed here - raise an amendment instead.',
+        { fields: ['lines'], usage },
+      );
+    }
+    const { buyer: lineBuyer } = await resolveBuyerAndStyle(
+      input.buyerId ?? existing.buyerId,
+      input.lines[0].styleId,
+    );
+    replacementLines = await resolveLines(input, lineBuyer);
+    const header = headerFromLines(replacementLines, D(0));
+    input = {
+      ...input,
+      orderQty: header.orderQty.toString(),
+      styleId: header.styleId,
+      colorCode: header.colorCode,
+      sizeGroup: header.sizeGroup,
+      // Prices travel on the lines; the single-line header price does not apply.
+      unitPrice: undefined,
+    };
+  }
+
   const touchedStructural = STRUCTURAL_FIELDS.filter(
     (f) => input[f] !== undefined && String(input[f]) !== String(existing[f]),
   );
@@ -800,10 +1091,12 @@ export async function update(id, input, actorId) {
   let excessApprovedById = existing.excessApprovedById;
   let excessRejectionReason = existing.excessRejectionReason;
 
+  const policy = await excessPolicy({ orderId: id, buyerId });
+
   if (quantityMoved) {
     // The figures move together or not at all - the same band that decides a
     // new order decides a changed one.
-    const excess = excessOnEntry(excessPct);
+    const excess = excessOnEntry(excessPct, policy);
     excessApprovalStatus = excess.status;
     excessApprovedPct = excess.approvedPct;
     excessApprovedAt = excess.automatic ? new Date() : null;
@@ -812,22 +1105,31 @@ export async function update(id, input, actorId) {
     excessRejectionReason = null;
   }
 
-  if (excessPct.greaterThan(AUTO_APPROVED_EXCESS_PCT)) {
+  if (needsDecision(excessPct, policy)) {
     const justification = input.excessJustification ?? existing.excessJustification;
-    if (!justification) {
-      throw ApiError.badRequest(
-        `An excess above ${TOLERANCE_TEXT}% needs a justification - it goes to the Director for approval.`,
-        { field: 'excessJustification' },
-      );
-    }
+    if (!justification) throw justificationRequired(policy);
   }
 
   const effectiveQty = calculateEffectiveQty(orderQty, excessApprovedPct);
 
+  assertDatesInOrder(
+    input.exFactoryDate !== undefined ? input.exFactoryDate : existing.exFactoryDate,
+    input.buyerDeliveryDate !== undefined ? input.buyerDeliveryDate : existing.buyerDeliveryDate,
+  );
+
+  // A blank number keeps the one the order has; a different one must be free.
+  const newOrderNo = input.orderNo && input.orderNo !== existing.orderNo ? input.orderNo : null;
+  if (newOrderNo) {
+    if (await orderNoTaken(newOrderNo, id)) {
+      throw ApiError.conflict('This order number already exists', { field: 'orderNo' });
+    }
+    await advancePast('BUYER_ORDER', newOrderNo);
+  }
+
   const order = await prisma.buyerOrder.update({
     where: { id },
     data: {
-      ...(input.orderNo !== undefined ? { orderNo: input.orderNo } : {}),
+      ...(newOrderNo ? { orderNo: newOrderNo } : {}),
       ...(input.orderDate !== undefined ? { orderDate: new Date(input.orderDate) } : {}),
       ...(input.itemDescription !== undefined ? { itemDescription: input.itemDescription } : {}),
       ...(input.buyerId !== undefined ? { buyerId } : {}),
@@ -845,7 +1147,9 @@ export async function update(id, input, actorId) {
       ...(input.currency !== undefined ? { currency: input.currency } : {}),
       ...(input.shipMode !== undefined ? { shipMode: input.shipMode } : {}),
       ...(input.sizeGroup !== undefined ? { sizeGroup: input.sizeGroup } : {}),
+      ...(input.containerNo !== undefined ? { containerNo: input.containerNo } : {}),
       ...(input.remarks !== undefined ? { remarks: input.remarks } : {}),
+      ...commercialPatch(input),
       ...(input.excessJustification !== undefined
         ? { excessJustification: input.excessJustification }
         : {}),
@@ -877,7 +1181,39 @@ export async function update(id, input, actorId) {
    * already withdrawn - which is precisely what the re-check at approval exists
    * to prevent.
    */
+  if (replacementLines) {
+    // Nothing references these rows yet - that was checked above - so they
+    // are replaced outright rather than soft-deleted beside the new set, which
+    // would leave two answers to "what styles is this order for".
+    await prisma.$transaction([
+      prisma.buyerOrderLine.deleteMany({ where: { orderId: id } }),
+      prisma.buyerOrderLine.createMany({
+        data: lineRows(replacementLines, excessApprovedPct, actorId).map((r) => ({ ...r, orderId: id })),
+      }),
+    ]);
+  }
+
   await recomputeLineCeilings(id, excessApprovedPct, actorId);
+
+  /*
+   * The single-style form carries its price on the header. It can only mean
+   * one line, so it is refused on an order holding several - those are priced
+   * line by line through setPricing(), where each price names its line.
+   */
+  if (input.unitPrice !== undefined) {
+    const lines = order.lines ?? [];
+    if (lines.length !== 1) {
+      throw ApiError.badRequest(
+        'This order has several styles. Price each line from the order screen instead.',
+        { field: 'unitPrice' },
+      );
+    }
+    await prisma.buyerOrderLine.update({
+      where: { id: lines[0].id },
+      data: { unitPrice: blank(input.unitPrice) ? null : D(input.unitPrice), updatedById: actorId },
+    });
+  }
+  await refreshOrderValue(id, actorId);
 
   if (quantityMoved && excessApprovalStatus === 'PENDING') {
     await recordApproval(order, 'SUBMITTED', {
@@ -888,7 +1224,104 @@ export async function update(id, input, actorId) {
     });
   }
 
-  return project(order);
+  return project(await prisma.buyerOrder.findUnique({ where: { id }, include: LIST_INCLUDE }));
+}
+
+/** The commercial header fields an edit may carry, as a partial patch. */
+function commercialPatch(input) {
+  const date = (v) => (v ? new Date(v) : null);
+  return {
+    ...(input.buyerPoNo !== undefined ? { buyerPoNo: input.buyerPoNo || null } : {}),
+    ...(input.buyerPoDate !== undefined ? { buyerPoDate: date(input.buyerPoDate) } : {}),
+    ...(input.exFactoryDate !== undefined ? { exFactoryDate: date(input.exFactoryDate) } : {}),
+    ...(input.priceTerms !== undefined ? { priceTerms: input.priceTerms || null } : {}),
+    ...(input.paymentTerms !== undefined ? { paymentTerms: input.paymentTerms || null } : {}),
+    ...(input.exchangeRate !== undefined
+      ? { exchangeRate: blank(input.exchangeRate) ? null : D(input.exchangeRate) }
+      : {}),
+  };
+}
+
+/**
+ * PRICES AN ORDER - its lines and its commercial terms.
+ *
+ * Separate from update() for one reason: a price is not structural. It does
+ * not change what is cut or bought, so it stays open after purchase orders
+ * and plans exist, when update() has long since closed the order's
+ * structure. It is still a commercial fact somebody is answerable for, so
+ * every change of price is written to the trail with the before and after.
+ *
+ * Closed only on a cancelled order, which has no value to state.
+ */
+export async function setPricing(id, input, actorId) {
+  const existing = await prisma.buyerOrder.findFirst({
+    where: { id, deletedAt: null },
+    include: { lines: { where: { deletedAt: null }, orderBy: { lineNo: 'asc' } } },
+  });
+  if (!existing) throw ApiError.notFound('Order');
+  if (existing.status === 'CANCELLED') {
+    throw ApiError.badRequest('A cancelled order cannot be priced');
+  }
+
+  assertDatesInOrder(
+    input.exFactoryDate !== undefined ? input.exFactoryDate : existing.exFactoryDate,
+    existing.buyerDeliveryDate,
+  );
+  await validateDropdowns(input);
+
+  const byId = new Map(existing.lines.map((l) => [l.id, l]));
+  const changes = [];
+  for (const [i, entry] of (input.lines ?? []).entries()) {
+    const line = byId.get(entry.id);
+    if (!line) {
+      throw ApiError.badRequest('That line is not on this order', { field: `lines.${i}.id` });
+    }
+    const before = line.unitPrice == null ? null : D(line.unitPrice);
+    const after = blank(entry.unitPrice) ? null : D(entry.unitPrice);
+    const same = (before === null && after === null) || (before && after && before.equals(after));
+    if (!same) changes.push({ line, before, after });
+  }
+
+  await prisma.$transaction(async (tx) => {
+    for (const { line, after } of changes) {
+      // Price and value in ONE write: `buyer_order_lines_value_follows_price`
+      // refuses a row holding one without the other, and it is checked per
+      // statement - so pricing an unpriced line, or clearing a priced one,
+      // fails if the value is left for refreshOrderValue to fill in after.
+      await tx.buyerOrderLine.update({
+        where: { id: line.id },
+        data: { unitPrice: after, lineValue: calculateLineValue(line.orderQty, after), updatedById: actorId },
+      });
+    }
+    await tx.buyerOrder.update({
+      where: { id },
+      data: {
+        ...commercialPatch(input),
+        ...(input.currency !== undefined ? { currency: input.currency || null } : {}),
+        updatedById: actorId,
+      },
+    });
+    await refreshOrderValue(id, actorId, tx);
+  });
+
+  if (changes.length) {
+    await recordApproval(existing, 'AMENDED', {
+      fromStatus: existing.excessApprovalStatus,
+      toStatus: existing.excessApprovalStatus,
+      actorId,
+      remarks:
+        'Prices changed: ' +
+        changes
+          .map(
+            ({ line, before, after }) =>
+              `line ${line.lineNo} ${before ? before.toFixed(4) : 'unpriced'} -> ` +
+              `${after ? after.toFixed(4) : 'unpriced'}`,
+          )
+          .join('; '),
+    });
+  }
+
+  return getById(id);
 }
 
 /**
@@ -919,12 +1352,14 @@ export async function amend(id, input, actorId) {
     throw ApiError.badRequest('An amendment must change something');
   }
 
-  const excess = excessOnEntry(excessPct);
+  const policy = await excessPolicy({
+    orderId: id,
+    buyerId: input.buyerId ?? existing.buyerId,
+  });
+  const excess = excessOnEntry(excessPct, policy);
 
   if (excess.status === 'PENDING' && !(input.excessJustification ?? existing.excessJustification)) {
-    throw ApiError.badRequest(`An excess above ${TOLERANCE_TEXT}% needs a justification`, {
-      field: 'excessJustification',
-    });
+    throw justificationRequired(policy);
   }
 
   const excessApprovalStatus = excess.status;
@@ -1220,7 +1655,7 @@ async function recordApproval(order, action, { fromStatus, toStatus, actorId, ac
 
 /** Order dropdown for the downstream modules. */
 export async function options() {
-  return prisma.buyerOrder.findMany({
+  const orders = await prisma.buyerOrder.findMany({
     where: { deletedAt: null, status: { notIn: ['CANCELLED', 'COMPLETED'] } },
     orderBy: { orderDate: 'desc' },
     take: OPTIONS_LIMIT,
@@ -1230,13 +1665,61 @@ export async function options() {
       orderQty: true,
       effectiveQty: true,
       colorCode: true,
+      // Filled onto a PO raised against the order, so it is not retyped.
+      containerNo: true,
       sizeGroup: true,
       status: true,
       buyerDeliveryDate: true,
-      buyer: { select: { id: true, buyerName: true } },
+      buyer: { select: { id: true, buyerName: true, buyerCode: true } },
       style: { select: { id: true, styleNo: true, styleDescription: true } },
+      // Every style on the order, not just the lead one - the quotation form
+      // offers only the items their BOMs call for.
+      lines: { where: { deletedAt: null }, select: { styleId: true } },
     },
   });
+  return withContainers(orders);
+}
+
+/**
+ * The container an order ships in, for the forms that pre-fill it on picking
+ * the order: the order's own Container No, else the current approved Plan
+ * Approval's, else the latest production plan's, else the latest purchase
+ * order raised against it. Dispatch reads it the same way (containerOf in
+ * dispatch.service.js).
+ */
+async function withContainers(orders) {
+  const missing = orders.filter((o) => !o.containerNo).map((o) => o.id);
+  if (!missing.length) return orders;
+
+  const [approvals, plans, purchases] = await Promise.all([
+    prisma.planApproval.findMany({
+      where: {
+        orderId: { in: missing },
+        deletedAt: null,
+        approvalStatus: 'APPROVED',
+        isCurrent: true,
+        containerNo: { not: null },
+      },
+      orderBy: { approvalNo: 'desc' },
+      select: { orderId: true, containerNo: true },
+    }),
+    prisma.planning.findMany({
+      where: { orderId: { in: missing }, deletedAt: null, containerNo: { not: null } },
+      orderBy: { createdAt: 'desc' },
+      select: { orderId: true, containerNo: true },
+    }),
+    prisma.purchaseOrder.findMany({
+      where: { orderId: { in: missing }, deletedAt: null, containerNo: { not: null } },
+      orderBy: { createdAt: 'desc' },
+      select: { orderId: true, containerNo: true },
+    }),
+  ]);
+
+  const found = new Map();
+  for (const row of [...approvals, ...plans, ...purchases]) {
+    if (row.containerNo?.trim() && !found.has(row.orderId)) found.set(row.orderId, row.containerNo);
+  }
+  return orders.map((o) => (o.containerNo ? o : { ...o, containerNo: found.get(o.id) ?? null }));
 }
 
 /**

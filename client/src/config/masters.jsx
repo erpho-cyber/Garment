@@ -117,7 +117,7 @@ export const buyerMaster = {
   idField: 'id',
   titleField: 'buyerName',
   defaultSort: 'buyerName',
-  searchPlaceholder: 'Search code, name, contact, email, country...',
+  searchPlaceholder: 'Search code, name, contact, email, country…',
   filters: [{ name: 'country', label: 'Country', listCode: 'Country' }],
   columns: [
     { field: 'buyerCode', label: 'Buyer Code', sortable: true, className: 'code' },
@@ -220,7 +220,7 @@ export const vendorMaster = {
   idField: 'id',
   titleField: 'vendorName',
   defaultSort: 'vendorName',
-  searchPlaceholder: 'Search code, name, contact, GST, category, city, location...',
+  searchPlaceholder: 'Search code, name, contact, GST, category, city, location…',
   filters: [{ name: 'category', label: 'Category', listCode: 'VendorCategory' }],
   /*
    * The six columns the Vendor Master sheet names, and only those.
@@ -325,7 +325,7 @@ export const employeeMaster = {
   idField: 'id',
   titleField: 'empName',
   defaultSort: 'empId',
-  searchPlaceholder: 'Search ID, name, department, unit...',
+  searchPlaceholder: 'Search ID, name, department, unit…',
   filters: [
     { name: 'department', label: 'Department', listCode: 'Department' },
     { name: 'designation', label: 'Designation', listCode: 'Designation' },
@@ -380,7 +380,7 @@ export const styleMaster = {
   titleField: 'styleNo',
   defaultSort: 'styleNo',
   modalSize: 'wide',
-  searchPlaceholder: 'Search style no, description, category, colour...',
+  searchPlaceholder: 'Search style no, description, category, color…',
   filters: [{ name: 'category', label: 'Category', listCode: 'StyleCategory' }],
   columns: [
     { field: 'styleNo', label: 'Style No', sortable: true, className: 'code' },
@@ -418,16 +418,22 @@ export const styleMaster = {
           label: 'Avg Fabric Utilization / Pc',
           type: 'number',
           step: '0.0001',
-          hint: 'Drives the "Order as per Style" requirement. Kept in step with the Fabric BOM '
-            + 'line. Leave it 0 if sampling has not decided it yet.',
         },
         {
           name: 'qtyPerCarton',
           label: 'Qty / Ctn',
           type: 'number',
           step: '1',
-          hint: 'Finished pieces per export carton, as the requirement sheet states it. '
-            + 'Leave blank if the sheet does not say - this is the specification, not a packed quantity.',
+        },
+        /* How the style is packed: one piece to a bag. Blank keeps 10 and 10. */
+        { name: 'bagsPerPacket', label: 'Bags / Packet', type: 'number', step: '1', placeholder: '10' },
+        { name: 'packetsPerCarton', label: 'Packets / Carton', type: 'number', step: '1', placeholder: '10' },
+        /* Hourly Monitoring paints a tailor's slot red when it is under this. */
+        {
+          name: 'hourlyTarget',
+          label: 'Hourly Target (pcs / tailor)',
+          type: 'number',
+          step: '1',
         },
         { name: 'status', label: 'Status', type: 'status' },
         { name: 'remarks', label: 'Remarks', type: 'textarea', span: 2 },
@@ -442,14 +448,16 @@ export const styleMaster = {
     colorCode: opt(60),
     avgFabricUtilizationPerPc: zeroOrPositive('Average fabric utilisation'),
     qtyPerCarton: optCount('Qty / Ctn'),
+    bagsPerPacket: optCount('Bags / Packet'),
+    packetsPerCarton: optCount('Packets / Carton'),
+    hourlyTarget: optCount('Hourly target'),
     status,
     remarks: opt(2000),
+    /*
+     * No spec sheet (measurements, closure, lining, artwork) on this form, by
+     * request. The columns are still on the style and still print on the
+     * cutting challan where a style already has them; leaving them out of the
+     * form sends nothing for them, so an edit here does not blank them.
+     */
   }),
-};
-
-export const MASTERS = {
-  buyers: buyerMaster,
-  vendors: vendorMaster,
-  employees: employeeMaster,
-  styles: styleMaster,
 };

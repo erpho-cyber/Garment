@@ -15,6 +15,8 @@ import { z } from 'zod';
 import { decimal, isoDate, listQuery, optionalText, uuid } from './common.validator.js';
 
 export const quotationListQuery = listQuery.extend({
+  /// Only the lines of one quote document.
+  headerId: uuid.optional(),
   authorisationStatus: z.enum(['PENDING', 'APPROVED', 'REJECTED']).optional(),
   vendorId: uuid.optional(),
   orderId: uuid.optional(),
@@ -36,7 +38,6 @@ const quotationBody = z.object({
   /// Accessory detail, mirroring the PO sheet (-> L_AccessoriesItem).
   accessoriesItem: optionalText(80),
   /// Free-text type of the accessory - "4-hole horn, 18L" for a Button.
-  accessoryType: optionalText(120),
   /// Excel: "Vendor Name" (Dropdown -> Vendor Master)
   vendorId: uuid,
   /// Excel: "Qty" (Manual)
@@ -56,6 +57,28 @@ const quotationBody = z.object({
 });
 
 export const createQuotationSchema = quotationBody;
+
+/**
+ * MULTI-LINE: one vendor quote, several items. The header carries the vendor,
+ * date and number; each line is what a single quotation always was.
+ */
+const quotationLine = quotationBody
+  .omit({ quotationNo: true, quotationDate: true, vendorId: true })
+  .extend({ orderId: uuid.nullish() });
+
+export const createQuotationDocumentSchema = z.object({
+  quotationNo: optionalText(40),
+  quotationDate: isoDate.optional(),
+  vendorId: uuid,
+  orderId: uuid.nullish(),
+  /// The vendor's own reference on their quote.
+  vendorRefNo: optionalText(60),
+  /// Prices held until.
+  validUntil: isoDate.nullish(),
+  authorisedBy: optionalText(120),
+  remarks: optionalText(2000),
+  lines: z.array(quotationLine).min(1, 'Add at least one item').max(100),
+});
 
 /** Every field optional on edit; the service decides what may actually move. */
 export const updateQuotationSchema = quotationBody.partial();

@@ -5,6 +5,7 @@ import * as c from '../controllers/grn.controller.js';
 import { idParam } from '../validators/common.validator.js';
 import {
   createGrnSchema,
+  createGrnDocumentSchema,
   grnListQuery,
   previewGrnSchema,
   setGrnStatusSchema,
@@ -25,6 +26,17 @@ router.get('/', can('GRN.VIEW'), validate({ query: grnListQuery }), c.list);
  * ledger is not a state this system is willing to hold.
  */
 router.post('/', can('GRN.CREATE'), validate({ body: createGrnSchema }), c.create);
+
+/** MULTI-LINE: one delivery, one bill, several PO lines. Before '/:id'. */
+router.post('/documents', can('GRN.CREATE'), validate({ body: createGrnDocumentSchema }), c.createDocument);
+/**
+ * THE REGISTER: one row per PURCHASE ORDER, with its receipts inside it. An
+ * order delivered on three vendor bills is three GRN documents - that is forced
+ * by the one-bill-per-PO rule - and reading them as three unrelated receipts is
+ * what this answers. Before '/:id', or the path is read as a receipt id.
+ */
+router.get('/by-purchase-order', can('GRN.VIEW'), validate({ query: grnListQuery }), c.listByPurchaseOrder);
+router.get('/documents/:id', can('GRN.VIEW'), validate({ params: idParam }), c.getDocument);
 
 router.get('/:id', can('GRN.VIEW'), validate({ params: idParam }), c.get);
 router.get('/:id/print', can('GRN.EXPORT'), validate({ params: idParam }), c.printView);
