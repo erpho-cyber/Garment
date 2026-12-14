@@ -75,6 +75,8 @@ export function PickerList({
   items,
   loading,
   selectedId,
+  /** Several chosen at once - each tap then toggles its row. Overrides selectedId. */
+  selectedIds,
   onSelect,
   getId = (i) => i.id,
   render,
@@ -124,7 +126,10 @@ export function PickerList({
           const id = getId(item);
           return (
             <div key={id}>
-              {render(item, { selected: id === selectedId, select: () => onSelect(id, item) })}
+              {render(item, {
+                selected: selectedIds ? selectedIds.includes(id) : id === selectedId,
+                select: () => onSelect(id, item),
+              })}
             </div>
           );
         })}

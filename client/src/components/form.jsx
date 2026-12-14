@@ -423,6 +423,7 @@ export function FormShell({
   disabled,
   children,
   footerNote,
+  extraActions,
 }) {
   return (
     <form onSubmit={onSubmit} noValidate>
@@ -437,6 +438,7 @@ export function FormShell({
 
       <div className="modal-footer">
         {footerNote && <div className="faint form-footer-note">{footerNote}</div>}
+        {extraActions}
         {onCancel && (
           <button type="button" className="btn" onClick={onCancel} disabled={busy}>
             {cancelLabel}

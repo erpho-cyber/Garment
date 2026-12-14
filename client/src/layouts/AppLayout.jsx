@@ -282,9 +282,9 @@ export default function AppLayout() {
 
       <nav className="sidebar" aria-label="Main navigation">
         <div className="sidebar-brand">
-          <span className="brand-mark" aria-hidden="true">SI</span>
+          <span className="brand-mark" aria-hidden="true">E</span>
           <span className="brand-text">
-            <strong>Sekawati Impex</strong>
+            <strong>ERP</strong>
           </span>
         </div>
 
@@ -479,7 +479,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
  */
 function useBreadcrumb(active, pathname) {
   return useMemo(() => {
-    if (!active) return ['Sekawati Impex'];
+    if (!active) return ['Home'];
 
     const trail = active.group === active.label ? [active.label] : [active.group, active.label];
     /*

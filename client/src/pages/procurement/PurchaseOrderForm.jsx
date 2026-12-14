@@ -41,11 +41,12 @@ import {
   Alert,
   CollapsibleField,
   CollapsibleSection,
+  EnumSelect,
   Field,
   Spinner,
   StationerySelect,
 } from '../../components/ui.jsx';
-import { fmtNum, fmtOrderStyle, fmtVendor, toDateInput, todayInput } from '../../utils/format.js';
+import { fmtBomMaterial, fmtNum, fmtOrderStyle, fmtVendor, toDateInput, todayInput } from '../../utils/format.js';
 import { loadFailed } from '../../services/loadFailures.js';
 
 /**
@@ -104,7 +105,7 @@ const ORDER_MODES = [
 /** Percent in the form, fraction on the wire. The server stores fractions. */
 const pctToFraction = (pct) => (pct === '' || pct === undefined ? undefined : String(Number(pct) / 100));
 
-export default function PurchaseOrderForm({ purchaseOrder, onSaved, onCancel }) {
+export default function PurchaseOrderForm({ purchaseOrder, onSaved, onCancel, onAddItem }) {
   const isNew = !purchaseOrder;
 
   const form = useZodForm(schema, {
@@ -246,6 +247,7 @@ export default function PurchaseOrderForm({ purchaseOrder, onSaved, onCancel }) 
 
   const isAccessory = item === 'Accessories' || Boolean(accessoriesItem);
   const isStationery = item === 'Stationery';
+  const isFabric = item === 'Fabric';
 
   /** What the folded Specification already holds, e.g. "HSN 5208 · 240 GSM · Navy". */
   const hsnCode = form.watch('hsnCode');
@@ -255,7 +257,6 @@ export default function PurchaseOrderForm({ purchaseOrder, onSaved, onCancel }) 
     gsm && `${gsm} GSM`,
     form.watch('content'),
     form.watch('colorCode'),
-    form.watch('size'),
   ].filter(Boolean).join(' · ');
 
   /*
@@ -352,6 +353,18 @@ export default function PurchaseOrderForm({ purchaseOrder, onSaved, onCancel }) 
    * it fills both. Only what the order actually holds is written - a blank on
    * the order does not erase something typed here.
    */
+  /*
+   * The delivery address starts as the vendor's, from the Vendor Master. Only
+   * on a CHANGE of vendor, so a PO opened for edit keeps the address it has.
+   */
+  const lastVendor = useRef(vendorId);
+  useEffect(() => {
+    if (lastVendor.current === vendorId) return;
+    lastVendor.current = vendorId;
+    const v = vendorOptions?.find((x) => x.id === vendorId);
+    if (v?.address) form.setValue('address', v.address, { shouldDirty: true });
+  }, [vendorId, vendorOptions, form]);
+
   const lastOrder = useRef(orderId);
   useEffect(() => {
     if (lastOrder.current === orderId) return;
@@ -361,6 +374,52 @@ export default function PurchaseOrderForm({ purchaseOrder, onSaved, onCancel }) 
     if (o.containerNo) form.setValue('containerNo', o.containerNo, { shouldDirty: true });
     if (o.colorCode) form.setValue('colorCode', o.colorCode, { shouldDirty: true });
   }, [orderId, orderOptions, form]);
+
+  /*
+   * ORDERED AS PER STYLE, THE MATERIAL COMES FROM THE BOM.
+   *
+   * The order's styles already say what has to be bought and how much, so the
+   * buyer picks a BOM material instead of retyping its item, detail, UOM and
+   * quantity. The quantity is the server's requirement for the effective
+   * order quantity, wastage included - the figure the order screen shows.
+   */
+  const [materials, setMaterials] = useState([]);
+  const [bomPick, setBomPick] = useState('');
+  useEffect(() => {
+    setBomPick('');
+    if (orderMode !== 'AS_PER_STYLE' || !orderId) {
+      setMaterials([]);
+      return;
+    }
+    let live = true;
+    ordersApi
+      .get(orderId)
+      .then((o) => live && setMaterials(o.materials ?? []))
+      .catch(() => live && setMaterials([]));
+    return () => {
+      live = false;
+    };
+  }, [orderMode, orderId]);
+
+  function fillFromBom(value) {
+    setBomPick(value);
+    const m = materials[Number(value)];
+    if (value === '' || !m) return;
+    // As for the quotation: move the refs first so their effects do not wipe
+    // the variety and sub category just filled in.
+    lastStationery.current = false;
+    lastAccessory.current = m.accessoriesItem ?? '';
+    const opts = { shouldDirty: true, shouldValidate: true };
+    form.setValue('item', m.itemCategory, opts);
+    form.setValue('subCategory', m.subCategory ?? '', opts);
+    form.setValue('accessoriesItem', m.accessoriesItem ?? '', opts);
+    form.setValue('accessoryType', m.accessoryType ?? '', opts);
+    form.setValue('uom', m.uom, opts);
+    form.setValue('orderQty', m.qty, opts);
+    for (const f of ['colorCode', 'gsm', 'content', 'hsnCode']) {
+      if (m[f]) form.setValue(f, m[f], { shouldDirty: true });
+    }
+  }
 
   return (
     <FormShell
@@ -375,6 +434,15 @@ export default function PurchaseOrderForm({ purchaseOrder, onSaved, onCancel }) 
         preview?.nextPoId && isNew
           ? `Will be numbered ${preview.nextPoId} — the vendor's own series.`
           : undefined
+      }
+      extraActions={
+        // A second item makes it a multi-item PO: the grid takes over, with
+        // everything typed here carried across as its first line.
+        isNew && onAddItem && (
+          <button type="button" className="btn" disabled={busy} onClick={() => onAddItem(form.getValues())}>
+            Add an item
+          </button>
+        )
       }
     >
       {!isNew && purchaseOrder.decided && (
@@ -460,6 +528,17 @@ export default function PurchaseOrderForm({ purchaseOrder, onSaved, onCancel }) 
         </>
 
         <FieldGroup title="What is being bought">
+          {materials.length > 0 && (
+            <Field label="From BOM" htmlFor="bomMaterial">
+              <EnumSelect
+                id="bomMaterial"
+                options={materials.map((m, i) => ({ value: String(i), label: fmtBomMaterial(m) }))}
+                placeholder="Select material..."
+                value={bomPick}
+                onChange={(e) => fillFromBom(e.target.value)}
+              />
+            </Field>
+          )}
           <RHFMasterSelect form={form} name="item" label="Item" listCode="ItemCategory" required />
           {/*
             The two halves of "what is it", and only one of them applies.
@@ -539,24 +618,32 @@ export default function PurchaseOrderForm({ purchaseOrder, onSaved, onCancel }) 
                   : undefined
             }
           />
+          {/* Fabric cannot be approved without these, so they are not folded. */}
+          {isFabric && (
+            <>
+              <RHFMasterSelect form={form} name="gsm" label="GSM" listCode="GSM" required />
+              <RHFMasterSelect form={form} name="content" label="Content" listCode="FabricContent" required />
+              <RHFMasterSelect form={form} name="colorCode" label="Color code" listCode="ColorCode" required />
+            </>
+          )}
         </FieldGroup>
 
         {/* All optional, so folded; the title line says what is already set. */}
         <CollapsibleSection title="Specification" summary={specSummary || 'optional'}>
           <RHFInput form={form} name="hsnCode" label="HSN Code" />
           {/* GSM and Content describe cloth. A zip or a pen has neither. */}
-          {!isAccessory && !isStationery && (
+          {!isAccessory && !isStationery && !isFabric && (
             <>
               <RHFMasterSelect form={form} name="gsm" label="GSM" listCode="GSM" />
               <RHFMasterSelect form={form} name="content" label="Content" listCode="FabricContent" />
             </>
           )}
-          <RHFMasterSelect form={form} name="colorCode" label="Color code" listCode="ColorCode" />
-          <RHFInput form={form} name="size" label="Size" hint="As the vendor must supply it, e.g. 20 cm, 18L, 12 x 16." />
+          {!isFabric && <RHFMasterSelect form={form} name="colorCode" label="Color code" listCode="ColorCode" />}
         </CollapsibleSection>
 
-        {/* No Address box: the server snapshots the vendor's address onto the
-            PO, and an edited PO keeps the one it was saved with. */}
+        {/* Filled from the vendor when one is chosen, editable either way.
+            Approval refuses a PO without it. */}
+        <RHFTextArea form={form} name="address" label="Delivery address" className="span-2" required />
         <CollapsibleField className="span-2">
           <RHFTextArea form={form} name="remarks" label="Remarks" />
         </CollapsibleField>

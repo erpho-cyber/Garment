@@ -564,7 +564,6 @@ function ReportView({ descriptor, onBack, options }) {
 
       <article className="rv-sheet">
         <header className="rv-sheet-head">
-          <div className="rv-company">Sekawati Impex</div>
           <div className="rv-sheet-title">{descriptor.title}</div>
           <div className="rv-sheet-period">{period}</div>
         </header>

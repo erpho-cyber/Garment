@@ -82,20 +82,15 @@ const BACK_TO = {
  * The letterhead of last resort, used when the server sends no company block -
  * which is every document today, because no `printView` returns one.
  *
- * These are the real registered particulars, taken from the company's own site
- * (sekawati.com, which publishes them as schema.org PostalAddress). `line` used
- * to be the strapline "Bag and tote manufacturers", which was fine under the
- * name at the top of the page and quite wrong in the "Ship to" box, where a
- * vendor reads it as the address to deliver to.
- *
- * The GST number's 08 prefix is Rajasthan, which agrees with the address.
+ * Blank on purpose: the client names no company. Whatever is left empty here is
+ * simply not printed.
  */
-const COMPANY = {
-  name: 'Sekawati Impex',
-  line: 'G-90, Garment Zone, Sitapura Industrial Area, Jaipur - 302022, Rajasthan, India',
-  gstin: '08ADSPG8203G1ZG',
-  phone: '+91 80438 26505',
-};
+const COMPANY = { name: '', line: '', gstin: '', phone: '' };
+
+/** Who the goods belong to, for the terms on a challan. */
+function ownerOf(doc) {
+  return companyOf(doc).name || 'the sender';
+}
 
 /** The letterhead for this document: the server's, falling back to the above. */
 function companyOf(doc) {
@@ -209,11 +204,9 @@ function Header({ doc }) {
   return (
     <div className="print-header">
       <div className="print-brand">
-        {/* Served from client/public. A letterhead without the mark is a memo. */}
-        <img className="print-logo" src="/logo.jpg" alt="" />
         <div>
-        <div className="print-company">{company.name}</div>
-        <div className="print-company-sub">{company.line}</div>
+        {company.name && <div className="print-company">{company.name}</div>}
+        {company.line && <div className="print-company-sub">{company.line}</div>}
         {company.gstin && <div className="print-company-sub">GSTIN: {company.gstin}</div>}
         </div>
       </div>
@@ -522,13 +515,16 @@ export function PurchaseOrderSheet({ doc }) {
 
 function GatePassBody({ doc }) {
   const { line, authorisation, reference } = doc;
+  // Every line of the delivery; an unallocated pass prints its one blank line.
+  const lines = doc.lines?.length ? doc.lines : [line];
+  const several = lines.length > 1;
 
   return (
     <>
       <PrintGrid>
         <PrintField label="Type" value={fmtEnum(doc.type)} />
         <PrintField label="Status" value={fmtEnum(doc.status)} />
-        <PrintField label="Reference document" value={reference.linkedDocNo} />
+        <PrintField label="Reference document" value={several ? lines.map((l) => l.linkedDocNo).join(', ') : reference.linkedDocNo} />
         <PrintField label="Reference type" value={fmtEnum(reference.kind)} />
       </PrintGrid>
 
@@ -537,6 +533,7 @@ function GatePassBody({ doc }) {
       <table className="print-table">
         <thead>
           <tr>
+            {several && <th>Reference</th>}
             <th>Item</th>
             <th>Purpose</th>
             <th>UOM</th>
@@ -546,16 +543,19 @@ function GatePassBody({ doc }) {
           </tr>
         </thead>
         <tbody>
-          <tr>
-            <td>{line.item}</td>
-            <td>{fmtEnum(line.purpose)}</td>
-            <td>{line.uom}</td>
-            <td className="num">{fmtNum(line.qty, { decimals: 4 })}</td>
-            <td className="num">
-              {line.receivedQty === null ? '—' : fmtNum(line.receivedQty, { decimals: 4 })}
-            </td>
-            <td className="num">{line.variationPctDisplay}%</td>
-          </tr>
+          {lines.map((l, i) => (
+            <tr key={l.lineNo ?? i}>
+              {several && <td>{l.linkedDocNo}</td>}
+              <td>{l.item}</td>
+              <td>{fmtEnum(line.purpose)}</td>
+              <td>{l.uom}</td>
+              <td className="num">{fmtNum(l.qty, { decimals: 4 })}</td>
+              <td className="num">
+                {l.receivedQty === null ? '—' : fmtNum(l.receivedQty, { decimals: 4 })}
+              </td>
+              <td className="num">{l.variationPctDisplay}%</td>
+            </tr>
+          ))}
         </tbody>
       </table>
 
@@ -979,7 +979,7 @@ function JobWorkBody({ doc }) {
 
       <ChallanTerms
         items={[
-          `The fabric is sent for ${doc.processLabel.toLowerCase()} only and remains the property of ${companyOf(doc).name}. It is not for sale.`,
+          `The fabric is sent for ${doc.processLabel.toLowerCase()} only and remains the property of ${ownerOf(doc)}. It is not for sale.`,
           `Quote Job No ${doc.jobNo} on the return challan and on the invoice.`,
           `${line.lossLabel} of up to ${line.standardShrinkagePctDisplay}% is allowed. A return short by more than that is sent for scrutiny.`,
           'Check the quantity on receipt and report any shortage or damage before processing.',
@@ -1106,7 +1106,7 @@ function FabricIssueChallanBody({ doc }) {
 
       <ChallanTerms
         items={[
-          `Sent for ${process.toLowerCase()} job work only. The fabric remains the property of ${companyOf(doc).name} and is not for sale.`,
+          `Sent for ${process.toLowerCase()} job work only. The fabric remains the property of ${ownerOf(doc)} and is not for sale.`,
           `Quote Challan No ${doc.challanNo}${po ? ` and Job work PO ${po.jobWorkNo}` : ''} on the return challan and on the invoice.`,
           'Check the quantity on receipt and report any shortage or damage before processing.',
         ]}

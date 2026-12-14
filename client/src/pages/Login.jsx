@@ -60,7 +60,7 @@ export default function Login() {
   return (
     <div className="auth-page">
       <form className="auth-card" onSubmit={handleSubmit} noValidate>
-        <h1>Sekawati Impex ERP</h1>
+        <h1>ERP</h1>
         <p className="sub">Sign in to continue</p>
 
         <Alert kind="error">{serverError}</Alert>

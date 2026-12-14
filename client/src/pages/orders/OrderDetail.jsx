@@ -222,16 +222,14 @@ export default function OrderDetail() {
             <Detail label="Buyer PO No" value={order.buyerPoNo} mono />
             <Detail label="Buyer PO Date" value={fmtDate(order.buyerPoDate)} />
             <Detail label="Ex-Factory Date" value={fmtDate(order.exFactoryDate)} />
-            <Detail label="Price Terms" value={order.priceTerms} />
-            <Detail label="Payment Terms" value={order.paymentTerms} />
             <Detail
-              label="Order Value"
+              label={`Order Value${order.currency ? ` (${order.currency})` : ''}`}
               value={
-                fmtMoney(order.orderValue, order.currency) ??
+                fmtMoney(order.orderValue) ??
                 (order.pricePending ? 'Not every line is priced yet' : null)
               }
             />
-            <Detail label="Order Value (INR)" value={fmtMoney(order.orderValueInr, 'INR')} />
+            <Detail label="Order Value (INR)" value={fmtMoney(order.orderValueInr)} />
           </div>
         </div>
         <TableWrap>
@@ -583,12 +581,6 @@ function PricingDialog({ order, onCancel, onDone }) {
           </Field>
           <Field label="Ex-Factory Date" hint="On or before the buyer delivery date.">
             <TextInput type="date" value={terms.exFactoryDate} onChange={set('exFactoryDate')} />
-          </Field>
-          <Field label="Price Terms">
-            <TextInput value={terms.priceTerms} onChange={set('priceTerms')} />
-          </Field>
-          <Field label="Payment Terms">
-            <TextInput value={terms.paymentTerms} onChange={set('paymentTerms')} />
           </Field>
         </div>
         <TableWrap>

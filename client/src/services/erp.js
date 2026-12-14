@@ -270,6 +270,11 @@ export const purchaseOrders = {
     request({ method: 'POST', url: '/purchase-orders/stationery-items', data: { value } }),
   printDocument: (id) => request({ method: 'GET', url: `/purchase-orders/documents/${id}/print` }),
   approveDocument: (id, body) => request({ method: 'POST', url: `/purchase-orders/documents/${id}/approve`, data: body ?? {} }),
+  /** The rest of an approved line is not coming: close it at what arrived. */
+  close: (id, reason) => request({ method: 'POST', url: `/purchase-orders/${id}/close`, data: { reason } }),
+  /** One delivery address for the document and every line not yet decided. */
+  setDocumentAddress: (id, address) =>
+    request({ method: 'PATCH', url: `/purchase-orders/documents/${id}/address`, data: { address } }),
   rejectDocument: (id, reason) => request({ method: 'POST', url: `/purchase-orders/documents/${id}/reject`, data: { reason } }),
   update: (id, body) => request({ method: 'PATCH', url: `/purchase-orders/${id}`, data: body }),
   remove: (id) => request({ method: 'DELETE', url: `/purchase-orders/${id}` }),

@@ -41,6 +41,7 @@ import {
 import { Alert, CollapsibleField, Field, Spinner, TextInput } from '../../components/ui.jsx';
 import { fmtNum, todayInput } from '../../utils/format.js';
 import { loadFailed } from '../../services/loadFailures.js';
+import RollImport, { rollsTotal } from '../../components/RollImport.jsx';
 import TableWrap from '../../components/TableWrap.jsx';
 
 const schema = z.object({
@@ -176,6 +177,8 @@ export default function GrnForm({ purchaseOrderId, gatePassId, onSaved, onCancel
             ? rolls.map((r) => ({
                 rollNo: r.rollNo || null,
                 qty: String(r.qty),
+                shade: r.shade || undefined,
+                dyeLot: r.dyeLot || undefined,
               }))
             : undefined,
         acknowledgeToleranceBreach: acknowledge || undefined,
@@ -278,6 +281,9 @@ export default function GrnForm({ purchaseOrderId, gatePassId, onSaved, onCancel
           total={rollTotal}
           balanced={rollsBalance}
           nextRollNo={preview.nextRollNo}
+          onImported={(sum) => {
+            if (receivingQty === '') form.setValue('receivingQty', sum);
+          }}
         />
       )}
 
@@ -344,8 +350,15 @@ function ReceiptFigures({ preview, loading }) {
  * no roll accounts for is stock nobody can find - and that is checked here for
  * the sake of the person typing, and again on the server, which is what counts.
  */
-function RollLines({ rolls, setRolls, uom, receivingQty, total, balanced, nextRollNo }) {
+function RollLines({ rolls, setRolls, uom, receivingQty, total, balanced, nextRollNo, onImported }) {
   const add = () => setRolls((r) => [...r, blankRoll()]);
+  // Imported rows join whatever was typed, less any blank rows.
+  const imported = (rows) => {
+    setRolls((r) => [...r.filter((x) => x.rollNo || x.qty), ...rows.map((x) => ({ ...blankRoll(), ...x }))]);
+    onImported?.(rollsTotal(rows));
+  };
+  // Shade and dye lot come in from a packing list; shown only when they do.
+  const graded = rolls.some((r) => r.shade || r.dyeLot);
   const remove = (key) => setRolls((r) => r.filter((x) => x.key !== key));
   const set = (key, field, value) =>
     setRolls((r) => r.map((x) => (x.key === key ? { ...x, [field]: value } : x)));
@@ -368,6 +381,8 @@ function RollLines({ rolls, setRolls, uom, receivingQty, total, balanced, nextRo
                 <tr>
                   <th>Roll No</th>
                   <th className="num">Qty ({uom})</th>
+                  {graded && <th>Shade</th>}
+                  {graded && <th>Dye lot</th>}
                   <th />
                 </tr>
               </thead>
@@ -391,6 +406,16 @@ function RollLines({ rolls, setRolls, uom, receivingQty, total, balanced, nextRo
                         onChange={(e) => set(r.key, 'qty', e.target.value)}
                       />
                     </td>
+                    {graded && (
+                      <td>
+                        <TextInput value={r.shade ?? ''} maxLength={20} onChange={(e) => set(r.key, 'shade', e.target.value)} />
+                      </td>
+                    )}
+                    {graded && (
+                      <td>
+                        <TextInput value={r.dyeLot ?? ''} maxLength={40} onChange={(e) => set(r.key, 'dyeLot', e.target.value)} />
+                      </td>
+                    )}
                     <td className="actions">
                       <button type="button" className="btn btn-sm" onClick={() => remove(r.key)}>
                         Remove
@@ -412,9 +437,12 @@ function RollLines({ rolls, setRolls, uom, receivingQty, total, balanced, nextRo
         )}
 
         <Field>
-          <button type="button" className="btn" onClick={add} style={{ marginTop: 8 }}>
-            Add a roll
-          </button>
+          <span className="row" style={{ marginTop: 8, gap: 8 }}>
+            <button type="button" className="btn" onClick={add}>
+              Add a roll
+            </button>
+            <RollImport className="btn" onRolls={imported} />
+          </span>
         </Field>
       </div>
     </div>
